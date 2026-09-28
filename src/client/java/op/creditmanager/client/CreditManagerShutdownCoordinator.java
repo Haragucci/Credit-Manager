@@ -24,7 +24,7 @@ public final class CreditManagerShutdownCoordinator {
                 && services.flushBackup(timeouts.backup());
         boolean queriesStopped = services.stopQueries(timeouts.queries());
         boolean skinFlushed = services.stopSkins(timeouts.skins());
-        boolean leaseReleased = backupFlushed && queriesStopped && skinFlushed && services.releaseStorage();
+        boolean leaseReleased = backupFlushed && queriesStopped && services.releaseStorage();
         return new ShutdownResult(mutationsStopped, recoveryStopped, backupFlushed,
                 queriesStopped, skinFlushed, leaseReleased);
     }

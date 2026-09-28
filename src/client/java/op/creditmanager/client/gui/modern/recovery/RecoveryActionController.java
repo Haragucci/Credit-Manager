@@ -3,6 +3,7 @@ package op.creditmanager.client.gui.modern.recovery;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -18,12 +19,14 @@ public final class RecoveryActionController {
     }
 
     public boolean start(Action action, Supplier<Boolean> operation, Executor executor,
-                         Consumer<Runnable> publication, Consumer<Result> completion) {
+                         Consumer<Runnable> publication, TechnicalCompletion technicalCompletion,
+                         Consumer<Result> uiCompletion) {
         Objects.requireNonNull(action);
         Objects.requireNonNull(operation);
         Objects.requireNonNull(executor);
         Objects.requireNonNull(publication);
-        Objects.requireNonNull(completion);
+        Objects.requireNonNull(technicalCompletion);
+        Objects.requireNonNull(uiCompletion);
         long ticket;
         synchronized (this) {
             if (disposed || running) return false;
@@ -32,39 +35,62 @@ public final class RecoveryActionController {
             activeTicket = ticket;
             state = State.running(action);
         }
-        CompletableFuture.supplyAsync(operation, executor).whenComplete((success, error) -> {
-            Result result = finishOperation(ticket, action, success, error);
-            if (result == null) return;
-            try {
-                publication.accept(() -> publish(ticket, result, completion));
-            } catch (RuntimeException publicationFailure) {
-                failPublication(ticket, action);
-            }
-        });
+        AtomicBoolean finalized = new AtomicBoolean();
+        AtomicBoolean uiPublished = new AtomicBoolean();
+        try {
+            CompletableFuture.supplyAsync(operation, executor).whenComplete((success, error) -> {
+                Result result = finalizeOperation(ticket, action,
+                        new Result(action, error == null && Boolean.TRUE.equals(success), error),
+                        technicalCompletion, finalized);
+                if (result != null) dispatchUi(publication, ticket, result, uiCompletion, uiPublished);
+            });
+        } catch (RuntimeException submissionFailure) {
+            Result result = finalizeOperation(ticket, action, new Result(action, false, submissionFailure),
+                    technicalCompletion, finalized);
+            if (result != null) dispatchUi(publication, ticket, result, uiCompletion, uiPublished);
+        }
         return true;
     }
 
-    private synchronized Result finishOperation(long ticket, Action action, Boolean success, Throwable error) {
-        if (ticket == activeTicket) {
-            running = false;
-            activeTicket = 0L;
+    private void dispatchUi(Consumer<Runnable> publication, long ticket, Result result,
+                            Consumer<Result> uiCompletion, AtomicBoolean uiPublished) {
+        try {
+            publication.accept(() -> publishUi(ticket, result, uiCompletion, uiPublished));
+        } catch (RuntimeException publicationFailure) {
+            if (!uiPublished.compareAndSet(false, true)) return;
+            synchronized (this) {
+                if (!disposed && ticket == sequence) state = State.error(result.action());
+            }
         }
-        if (disposed || ticket != sequence) return null;
-        boolean completed = error == null && Boolean.TRUE.equals(success);
-        return new Result(action, completed, error);
     }
 
-    private void publish(long ticket, Result result, Consumer<Result> completion) {
+    private Result finalizeOperation(long ticket, Action action, Result operationResult,
+                                     TechnicalCompletion technicalCompletion, AtomicBoolean finalized) {
+        if (!finalized.compareAndSet(false, true)) return null;
+        Result result;
+        try {
+            result = Objects.requireNonNull(technicalCompletion.complete(operationResult), "technicalCompletion result");
+        } catch (RuntimeException technicalFailure) {
+            result = new Result(action, false, technicalFailure);
+        }
+        synchronized (this) {
+            if (ticket == activeTicket) {
+                running = false;
+                activeTicket = 0L;
+            }
+            if (!disposed && ticket == sequence) {
+                state = result.success() ? State.success(result.action()) : State.error(result.action());
+            }
+        }
+        return result;
+    }
+
+    private void publishUi(long ticket, Result result, Consumer<Result> uiCompletion, AtomicBoolean uiPublished) {
+        if (!uiPublished.compareAndSet(false, true)) return;
         synchronized (this) {
             if (disposed || ticket != sequence) return;
-            state = result.success() ? State.success(result.action()) : State.error(result.action());
         }
-        completion.accept(result);
-    }
-
-    private synchronized void failPublication(long ticket, Action action) {
-        if (disposed || ticket != sequence) return;
-        state = State.error(action);
+        uiCompletion.accept(result);
     }
 
     public synchronized State state() {
@@ -81,7 +107,7 @@ public final class RecoveryActionController {
         state = State.idle();
     }
 
-    public enum Action { REPAIR, RECHECK, HEALTHY_BACKUP, SNAPSHOT, RESTORE, CREATE_EMPTY }
+    public enum Action { REPAIR_STORAGE_CONFIG, REPAIR, RECHECK, RETRY_PRIMARY, HEALTHY_BACKUP, SNAPSHOT, RESTORE, CREATE_EMPTY, APPLY_STORAGE, AUTO_DETECT, PATH_CHECK }
     public enum Status { IDLE, RUNNING, SUCCESS, ERROR }
     public record State(Status status, Action action) {
         public static State idle() { return new State(Status.IDLE, null); }
@@ -90,4 +116,9 @@ public final class RecoveryActionController {
         public static State error(Action action) { return new State(Status.ERROR, action); }
     }
     public record Result(Action action, boolean success, Throwable error) { }
+
+    @FunctionalInterface
+    public interface TechnicalCompletion {
+        Result complete(Result result);
+    }
 }

@@ -2,9 +2,9 @@
 
 CreditManager ist eine clientseitige Fabric-Mod für Minecraft **1.21.11**. Sie dokumentiert Forderungen, Schulden, Geld- und Item-Zahlungen sowie erkannte Paylogs lokal auf deinem Rechner.
 
-**Version:** `1.2.0-beta` · **Java:** `21` · **Minecraft:** `1.21.11`
+**Version:** `1.3.1-beta` · **Java:** `21` · **Minecraft:** `1.21.11`
 
-**Runtime-Stack:** Fabric Loader `0.18.4` oder neuer · Fabric API `0.141.3+1.21.11` · Loom `1.16.3` · H2 `2.3.232`
+**Runtime-Stack:** Fabric Loader `0.18.4` oder neuer · Fabric API `0.141.3+1.21.11` · Loom `1.16.3` · H2 `2.3.230`
 
 ## Bedienung
 
@@ -31,7 +31,7 @@ Dort lassen sich Deals, Zahlungen, Paylogs, Statistiken und Einstellungen verwal
 Alle Daten liegen im persistenten Instanzordner unter `CreditManagerLogs/`. Bei LabyMod liegt dieser Ordner direkt unter der jeweiligen LabyMod-Instanz und damit außerhalb des austauschbaren `overlay/`-Ordners.
 
 - Deals, Zahlungen, Ereignisse und Paylogs werden in der lokalen H2-Datenbank `creditmanager.mv.db` gespeichert.
-- H2 `2.3.232` ist als Jar-in-Jar im Release-Artefakt eingebettet; es ist keine separate H2-Installation und keine externe Datenbankverbindung erforderlich.
+- H2 `2.3.230` ist als Jar-in-Jar im Release-Artefakt eingebettet; es ist keine separate H2-Installation und keine externe Datenbankverbindung erforderlich.
 - Alte JSON-Dateien werden beim Start automatisch und verlustfrei migriert; sie werden danach archiviert, nicht gelöscht.
 - H2-Sicherungen werden als validierte ZIP-Archive mit Manifest im Unterordner `backups/` angelegt.
 - Vollständig logisch validierte Healthy Backups werden zusätzlich in einen pro Instanz isolierten Mirror unter dem stabilen Benutzerprofil gespiegelt. Dieser Mirror liegt außerhalb von Datenroot, Instanz und LabyMod-Overlay und besitzt einen eigenen Katalog sowie eigene Retention.

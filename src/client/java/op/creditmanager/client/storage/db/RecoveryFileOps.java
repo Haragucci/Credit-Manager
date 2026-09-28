@@ -1,12 +1,17 @@
 package op.creditmanager.client.storage.db;
 
+import op.creditmanager.client.storage.DurableFileOps;
+
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.Charset;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.CopyOption;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.Arrays;
 
 class RecoveryFileOps {
     void createDirectories(Path directory) throws IOException {
@@ -14,29 +19,43 @@ class RecoveryFileOps {
     }
 
     void copy(Path source, Path target, CopyOption... options) throws IOException {
-        Files.copy(source, target, options);
+        new DurableFileOps().copyNewVerified(source, target);
     }
 
     void moveWithoutReplacing(Path source, Path target) throws IOException {
         createDirectories(target.getParent());
-        try {
-            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException exception) {
-            Files.move(source, target);
+        if (Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) {
+            new DurableFileOps().copyNewVerified(source, target);
+            Files.delete(source);
+            return;
         }
+        if (!Files.isDirectory(source, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Recovery move source is not a regular file or directory");
+        }
+        var sourceStore = Files.getFileStore(source);
+        var targetStore = Files.getFileStore(target.getParent());
+        if (!sourceStore.name().equals(targetStore.name()) || !sourceStore.type().equals(targetStore.type())) {
+            throw new IOException("Cross-volume directory move requires explicit staged recovery");
+        }
+        Files.move(source, target);
     }
 
     void moveReplacing(Path source, Path target) throws IOException {
         createDirectories(target.getParent());
-        try {
-            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } catch (AtomicMoveNotSupportedException exception) {
-            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
-        }
+        if (!Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Recovery publish source is not regular");
+        new DurableFileOps().publish(target, Files.readAllBytes(source));
+        Files.delete(source);
     }
 
     void writeString(Path target, String value, Charset charset) throws IOException {
-        Files.writeString(target, value, charset);
+        byte[] bytes = value.getBytes(charset);
+        try (FileChannel channel = FileChannel.open(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE,
+                LinkOption.NOFOLLOW_LINKS)) {
+            ByteBuffer buffer = ByteBuffer.wrap(bytes);
+            while (buffer.hasRemaining()) channel.write(buffer);
+            channel.force(true);
+        }
+        if (!Arrays.equals(bytes, Files.readAllBytes(target))) throw new IOException("Recovery staging write failed verification");
     }
 
     void deleteIfExists(Path target) throws IOException {

@@ -1,0 +1,54 @@
+# Gradle
+.gradle/
+build/
+out/
+
+# IntelliJ IDEA
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# VS Code
+.vscode/
+
+# Minecraft development runtime
+run/
+
+# Runtime / test logs
+logs/
+*.log
+*.log.gz
+
+# CreditManager runtime data
+CreditManagerLogs/
+**/CreditManagerLogs/
+*.mv.db
+*.trace.db
+
+# Temporary files
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+
+# JVM crash files
+hs_err_pid*
+replay_pid*
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore

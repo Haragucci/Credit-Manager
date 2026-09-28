@@ -9,8 +9,10 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Objects;
@@ -19,6 +21,7 @@ import java.util.UUID;
 
 final class StorageIdentityGuard {
     private static final Gson GSON = new Gson();
+    private static final int MAX_SIDECAR_BYTES = 64 * 1024;
     private final DatabaseMetadataDao metadata;
     private final RecoveryFileOps fileOps;
 
@@ -55,9 +58,23 @@ final class StorageIdentityGuard {
     }
 
     Optional<StorageIdentity> readSidecar(Path sidecar) throws IOException {
-        if (!Files.isRegularFile(sidecar)) return Optional.empty();
+        if (!Files.exists(sidecar, LinkOption.NOFOLLOW_LINKS)) return Optional.empty();
+        BasicFileAttributes before = Files.readAttributes(sidecar, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!before.isRegularFile() || before.size() > MAX_SIDECAR_BYTES) {
+            throw new StorageIdentityException("Storage identity sidecar is not a regular local file");
+        }
         try {
-            StorageIdentity identity = GSON.fromJson(Files.readString(sidecar, StandardCharsets.UTF_8), StorageIdentity.class);
+            byte[] bytes;
+            try (var input = Files.newInputStream(sidecar, LinkOption.NOFOLLOW_LINKS)) {
+                bytes = input.readNBytes(MAX_SIDECAR_BYTES + 1);
+            }
+            BasicFileAttributes after = Files.readAttributes(sidecar, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (bytes.length > MAX_SIDECAR_BYTES || !after.isRegularFile() || before.size() != after.size()
+                    || !before.lastModifiedTime().equals(after.lastModifiedTime())
+                    || !Objects.equals(before.fileKey(), after.fileKey())) {
+                throw new StorageIdentityException("Storage identity sidecar changed during read");
+            }
+            StorageIdentity identity = GSON.fromJson(new String(bytes, StandardCharsets.UTF_8), StorageIdentity.class);
             if (identity == null) throw new StorageIdentityException("Storage identity sidecar is empty");
             return Optional.of(validated(identity.storageUuid(), identity.instanceKey(), String.valueOf(identity.createdAt()),
                     String.valueOf(identity.generation())));
@@ -83,10 +100,14 @@ final class StorageIdentityGuard {
         Path temporary = sidecar.resolveSibling(sidecar.getFileName() + ".tmp." + UUID.randomUUID());
         byte[] value = GSON.toJson(identity).getBytes(StandardCharsets.UTF_8);
         try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-            channel.write(ByteBuffer.wrap(value));
+            ByteBuffer buffer = ByteBuffer.wrap(value);
+            while (buffer.hasRemaining()) channel.write(buffer);
             channel.force(true);
         }
         try {
+            if (!java.util.Arrays.equals(value, Files.readAllBytes(temporary))) {
+                throw new IOException("Storage identity sidecar failed readback");
+            }
             fileOps.moveWithoutReplacing(temporary, sidecar);
         } catch (IOException exception) {
             fileOps.deleteIfExists(temporary);

@@ -1,5 +1,7 @@
 package op.creditmanager.client.storage.db;
 
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -7,6 +9,7 @@ import java.sql.SQLException;
 import java.util.concurrent.atomic.AtomicLong;
 
 final class DatabaseConnectionFactory {
+    private final AtomicLong openAttempts = new AtomicLong();
     private final AtomicLong openedConnections = new AtomicLong();
 
     void loadDriver() throws ClassNotFoundException {
@@ -32,9 +35,15 @@ final class DatabaseConnectionFactory {
         return openedConnections.get();
     }
 
+    long openAttemptCount() {
+        return openAttempts.get();
+    }
+
     private Connection open(String url) throws SQLException {
+        openAttempts.incrementAndGet();
+        Connection connection = DriverManager.getConnection(url);
         openedConnections.incrementAndGet();
-        return DriverManager.getConnection(url);
+        return connection;
     }
 
     private String url(Path databaseBase, boolean ifExists, boolean readOnly) throws SQLException {
@@ -47,14 +56,29 @@ final class DatabaseConnectionFactory {
     }
 
     private void requireMissing(Path databaseBase) throws SQLException {
-        if (java.nio.file.Files.exists(storagePath(databaseBase))) {
+        requireSafeAuxiliaryFiles(databaseBase);
+        if (Files.exists(storagePath(databaseBase), LinkOption.NOFOLLOW_LINKS)) {
             throw new SQLException("Fresh database target already exists", "90028");
         }
     }
 
     private void requireExisting(Path databaseBase) throws SQLException {
-        if (!java.nio.file.Files.isRegularFile(storagePath(databaseBase))) {
+        requireSafeAuxiliaryFiles(databaseBase);
+        Path storage = storagePath(databaseBase);
+        if (Files.isSymbolicLink(storage) || !Files.isRegularFile(storage, LinkOption.NOFOLLOW_LINKS)) {
             throw new SQLException("Existing database file is missing", "90013");
+        }
+    }
+
+    private void requireSafeAuxiliaryFiles(Path databaseBase) throws SQLException {
+        Path directory = databaseBase.toAbsolutePath().normalize().getParent();
+        String name = databaseBase.getFileName().toString();
+        for (String suffix : new String[]{".lock.db", ".trace.db"}) {
+            Path artifact = directory.resolve(name + suffix);
+            if (!Files.exists(artifact, LinkOption.NOFOLLOW_LINKS)) continue;
+            if (Files.isSymbolicLink(artifact) || !Files.isRegularFile(artifact, LinkOption.NOFOLLOW_LINKS)) {
+                throw new SQLException("Unsafe H2 auxiliary file: " + artifact.getFileName(), "90028");
+            }
         }
     }
 

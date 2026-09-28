@@ -149,11 +149,24 @@ class DatabasePerformanceTest {
         }
         assertEquals(revisionBefore + 31L, DatabaseManager.getInstance().revision());
         assertEquals(1_000_000L, count("credit_events"));
+        try (Connection connection = connection(); PreparedStatement statement = connection.prepareStatement(
+                "SELECT COUNT(*) FROM credit_events WHERE created_at>=? AND created_at<=? AND (LOWER(creditor)=? OR LOWER(debtor)=?)")) {
+            statement.setLong(1, 999_901L);
+            statement.setLong(2, 1_000_000L);
+            statement.setString(3, "creditor");
+            statement.setString(4, "creditor");
+            try (ResultSet result = statement.executeQuery()) {
+                assertTrue(result.next());
+                assertEquals(100L, result.getLong(1));
+            }
+        }
         long statisticsStarted = System.nanoTime();
         DatabaseManager.StatisticsEventSlice recent = DatabaseManager.getInstance()
                 .queryStatisticsEvents("creditor", 999_901L, 1_000_000L);
         long statisticsNanos = System.nanoTime() - statisticsStarted;
         assertEquals(100, recent.events().size());
+        assertEquals(999_901L, recent.events().getFirst().getTimestamp());
+        assertEquals(1_000_000L, recent.events().getLast().getTimestamp());
         assertTrue(recent.inactiveCreditIds().isEmpty());
         long firstPageStarted = System.nanoTime();
         DatabaseManager.QueryPage<?> firstPage = CreditEventRepository.getInstance().queryCreditPage(credit.getId(), 37, 0);

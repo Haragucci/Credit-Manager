@@ -1,18 +1,18 @@
 package op.creditmanager.client.gui.modern.recovery;
 
 import java.time.Duration;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 public final class RecoveryActionExecutor {
     private static final ThreadPoolExecutor EXECUTOR = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
-            new LinkedBlockingQueue<>(), runnable -> {
+            new ArrayBlockingQueue<>(16), runnable -> {
                 Thread thread = new Thread(runnable, "CreditManager-Recovery-Action");
                 thread.setDaemon(true);
                 return thread;
-            });
+            }, new ThreadPoolExecutor.AbortPolicy());
 
     private RecoveryActionExecutor() { }
 

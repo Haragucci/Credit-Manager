@@ -43,4 +43,29 @@ class ProcessStorageLeaseTest {
             assertTrue(second.isHeld());
         }
     }
+
+    @Test
+    void nonRegularLockPathIsRejectedWithoutModification() throws Exception {
+        Path lockPath = temporary.resolve(".creditmanager.lock");
+        Files.createDirectory(lockPath);
+
+        assertThrows(java.io.IOException.class, () -> ProcessStorageLease.tryAcquire(temporary));
+        assertTrue(Files.isDirectory(lockPath));
+    }
+
+    @Test
+    void symbolicLockPathIsRejectedWithoutTouchingTarget() throws Exception {
+        Path target = temporary.resolve("outside-lock-target");
+        byte[] original = "must-not-change".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        Files.write(target, original);
+        Path lockPath = temporary.resolve(".creditmanager.lock");
+        try {
+            Files.createSymbolicLink(lockPath, target);
+        } catch (UnsupportedOperationException | java.io.IOException | SecurityException exception) {
+            org.junit.jupiter.api.Assumptions.assumeTrue(false, "Symbolic links are not available: " + exception.getMessage());
+        }
+
+        assertThrows(java.io.IOException.class, () -> ProcessStorageLease.tryAcquire(temporary));
+        assertArrayEquals(original, Files.readAllBytes(target));
+    }
 }

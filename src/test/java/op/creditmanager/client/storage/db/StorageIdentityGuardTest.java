@@ -46,6 +46,23 @@ class StorageIdentityGuardTest {
     }
 
     @Test
+    void symbolicIdentitySidecarIsRejectedWithoutReadingItsTarget() throws Exception {
+        Path outside = temporary.resolveSibling(temporary.getFileName() + "-outside-identity.json");
+        byte[] contents = "{\"storageUuid\":\"00000000-0000-0000-0000-000000000000\"}"
+                .getBytes(StandardCharsets.UTF_8);
+        Files.write(outside, contents);
+        Path sidecar = temporary.resolve("storage_identity.json");
+        try {
+            Files.createSymbolicLink(sidecar, outside);
+        } catch (UnsupportedOperationException | java.io.IOException | SecurityException exception) {
+            org.junit.jupiter.api.Assumptions.assumeTrue(false, "Symbolic links are not available: " + exception.getMessage());
+        }
+
+        assertThrows(StorageIdentityGuard.StorageIdentityException.class, () -> guard.readSidecar(sidecar));
+        assertArrayEquals(contents, Files.readAllBytes(outside));
+    }
+
+    @Test
     void differentDatabaseIdentityIsRejected() throws Exception {
         Path base = temporary.resolve("creditmanager");
         Path sidecar = temporary.resolve("storage_identity.json");
@@ -85,5 +102,18 @@ class StorageIdentityGuardTest {
 
             assertThrows(StorageIdentityGuard.StorageIdentityException.class, () -> guard.inspect(connection, sidecar));
         }
+    }
+
+    @Test
+    void oversizedIdentitySidecarIsRejectedWithoutReplacement() throws Exception {
+        Path sidecar = temporary.resolve("storage_identity.json");
+        byte[] original = new byte[65 * 1024];
+        java.util.Arrays.fill(original, (byte) 'x');
+        Files.write(sidecar, original);
+
+        assertThrows(StorageIdentityGuard.StorageIdentityException.class, () -> guard.readSidecar(sidecar));
+        assertThrows(StorageIdentityGuard.StorageIdentityException.class,
+                () -> guard.writeSidecar(sidecar, guard.newIdentity("instance-a", 1L)));
+        assertArrayEquals(original, Files.readAllBytes(sidecar));
     }
 }

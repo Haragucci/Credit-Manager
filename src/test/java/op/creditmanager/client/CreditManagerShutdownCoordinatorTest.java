@@ -63,6 +63,20 @@ class wwwCreditManagerShutdownCoordinatorTest {
         assertFalse(services.calls.contains("release"));
     }
 
+    @Test
+    void optionalSkinFailureNeverPreventsSafeDatabaseLeaseRelease() {
+        RecordingServices services = new RecordingServices();
+        services.skinFlushed = false;
+
+        CreditManagerShutdownCoordinator.ShutdownResult result =
+                CreditManagerShutdownCoordinator.shutdown(services, TIMEOUTS);
+
+        assertTrue(result.backupFlushed());
+        assertFalse(result.skinFlushed());
+        assertTrue(result.leaseReleased());
+        assertTrue(services.calls.contains("release"));
+    }
+
     private static final class RecordingServices implements CreditManagerShutdownCoordinator.ShutdownServices {
         private final List<String> calls = new ArrayList<>();
         private boolean mutationsStopped = true;

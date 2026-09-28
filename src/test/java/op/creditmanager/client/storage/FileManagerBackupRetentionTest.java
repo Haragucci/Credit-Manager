@@ -51,6 +51,26 @@ class FileManagerBackupRetentionTest {
         }
     }
 
+    @Test
+    void tidyPreservesActiveTemporaryFilesAndUnrelatedBackupDirectoryContents() throws Exception {
+        Files.createDirectories(dataDirectory);
+        previousDirectory = (Path) dataDirectoryField().get(null);
+        dataDirectoryField().set(null, dataDirectory);
+        Path temporaryWrite = Files.writeString(dataDirectory.resolve("storage-commit.tmp"), "in progress");
+        Path backups = FileManager.getBackupDirectory();
+        Files.createDirectories(backups);
+        Path unrelated = Files.writeString(backups.resolve("user-notes.json"), "do not move");
+        createBackups(backups, "client_config", ".json");
+
+        FileManager.tidyAfterSuccessfulSave();
+
+        assertEquals("in progress", Files.readString(temporaryWrite));
+        assertEquals("do not move", Files.readString(unrelated));
+        try (var files = Files.list(backups)) {
+            assertEquals(12L, files.filter(path -> path.getFileName().toString().startsWith("client_config_backup_")).count());
+        }
+    }
+
     private void createBackups(Path backups, String type, String extension) throws Exception {
         for (int index = 0; index < 13; index++) {
             Path backup = backups.resolve(type + "_backup_" + index + extension);

@@ -2,17 +2,19 @@ package op.creditmanager.client.storage.db;
 
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
+import op.creditmanager.client.storage.DurableFileOps;
 import op.creditmanager.client.storage.db.DatabaseManager.BackupArtifactType;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Type;
-import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -30,6 +32,8 @@ import java.util.UUID;
 final class BackupMirrorService {
     private static final int RECENT_RETENTION = 24;
     private static final int MAX_RETENTION = 64;
+    private static final int MAX_SCAN_ENTRIES = 4096;
+    private static final int MAX_MANIFEST_BYTES = 8 * 1024 * 1024;
     private static final Gson GSON = new Gson();
     private static final Type MANIFEST_TYPE = new TypeToken<List<MirrorBackupEntry>>() { }.getType();
     private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("uuuu-MM-dd").withZone(ZoneOffset.UTC);
@@ -50,10 +54,18 @@ final class BackupMirrorService {
     }
 
     boolean hasEvidence() {
-        if (!enabled() || !Files.exists(root)) return false;
-        if (Files.isRegularFile(manifestFile())) return true;
-        try (var paths = Files.walk(root, 2)) {
-            return paths.filter(Files::isRegularFile).anyMatch(this::isBackupFile);
+        if (!enabled() || !Files.exists(root, LinkOption.NOFOLLOW_LINKS)) return false;
+        if (Files.exists(manifestFile(), LinkOption.NOFOLLOW_LINKS)) return true;
+        if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) return true;
+        if (!Files.exists(backupDirectory(), LinkOption.NOFOLLOW_LINKS)) return false;
+        if (!Files.isDirectory(backupDirectory(), LinkOption.NOFOLLOW_LINKS)) return true;
+        try (var paths = Files.newDirectoryStream(backupDirectory())) {
+            int count = 0;
+            for (Path path : paths) {
+                if (++count > MAX_SCAN_ENTRIES) return true;
+                if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) && isBackupFile(path)) return true;
+            }
+            return false;
         } catch (IOException exception) {
             return true;
         }
@@ -63,18 +75,20 @@ final class BackupMirrorService {
         if (!enabled()) return MirrorWriteResult.disabled();
         if (source == null || entry == null || !entry.healthy()
                 || entry.artifactType() != BackupArtifactType.RESTORABLE_HEALTHY
-                || !Files.isRegularFile(source)) return MirrorWriteResult.failed("mirror source is not a validated healthy backup");
+                || !Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) return MirrorWriteResult.failed("mirror source is not a validated healthy backup");
         Path target = safeBackupPath(entry.filename());
         if (target == null) return MirrorWriteResult.failed("mirror filename is unsafe");
         Path temporary = target.resolveSibling(target.getFileName() + "." + UUID.randomUUID() + ".tmp");
         try {
+            ManifestRead manifest = readManifest();
+            if (!manifest.valid()) return MirrorWriteResult.failed("mirror manifest is corrupt or unreadable");
             fileOps.createDirectories(target.getParent());
             String sourceHash = sha256(source);
             long sourceSize = Files.size(source);
             if (!sourceHash.equals(entry.sha256()) || sourceSize != entry.size()) {
                 return MirrorWriteResult.failed("local backup metadata does not match the source artifact");
             }
-            if (Files.isRegularFile(target)) {
+            if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
                 if (!sourceHash.equals(sha256(target)) || sourceSize != Files.size(target)) {
                     return MirrorWriteResult.failed("a divergent mirror artifact already uses the same filename");
                 }
@@ -91,7 +105,6 @@ final class BackupMirrorService {
                     return MirrorWriteResult.failed("published mirror checksum verification failed");
                 }
             }
-            ManifestRead manifest = readManifest();
             List<MirrorBackupEntry> entries = new ArrayList<>(manifest.entries());
             entries.removeIf(value -> value.filename().equals(entry.filename()));
             entries.add(entry);
@@ -109,19 +122,38 @@ final class BackupMirrorService {
     }
 
     List<Path> candidateFiles() {
-        if (!enabled() || !Files.isDirectory(backupDirectory())) return List.of();
-        try (var files = Files.list(backupDirectory())) {
-            return files.filter(Files::isRegularFile).filter(this::isBackupFile)
-                    .sorted(Comparator.comparingLong(this::modifiedAt).reversed()).toList();
+        if (!enabled() || !Files.exists(backupDirectory(), LinkOption.NOFOLLOW_LINKS)) return List.of();
+        if (!Files.isDirectory(backupDirectory(), LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalStateException("Mirror backup directory is not a safe directory");
+        }
+        try (var files = Files.newDirectoryStream(backupDirectory())) {
+            List<Path> candidates = new ArrayList<>();
+            int count = 0;
+            for (Path path : files) {
+                if (++count > MAX_SCAN_ENTRIES) throw new IOException("Mirror backup scan limit exceeded");
+                if (!isBackupFile(path)) continue;
+                BasicFileAttributes attributes = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                if (!attributes.isRegularFile()) throw new IOException("Unsafe mirror backup artifact: " + path.getFileName());
+                candidates.add(path);
+            }
+            candidates.sort(Comparator.comparingLong(this::modifiedAt).reversed());
+            return List.copyOf(candidates);
         } catch (IOException exception) {
-            return List.of();
+            throw new IllegalStateException("Mirror backup directory could not be scanned", exception);
         }
     }
 
     ManifestRead readManifest() {
-        if (!enabled() || !Files.isRegularFile(manifestFile())) return new ManifestRead(List.of(), true);
+        if (!enabled() || !Files.exists(manifestFile(), LinkOption.NOFOLLOW_LINKS)) return new ManifestRead(List.of(), true);
+        if (!Files.isRegularFile(manifestFile(), LinkOption.NOFOLLOW_LINKS)) return new ManifestRead(List.of(), false);
         try {
-            List<MirrorBackupEntry> entries = GSON.fromJson(Files.readString(manifestFile(), StandardCharsets.UTF_8), MANIFEST_TYPE);
+            if (Files.size(manifestFile()) > MAX_MANIFEST_BYTES) return new ManifestRead(List.of(), false);
+            byte[] bytes;
+            try (var input = Files.newInputStream(manifestFile(), LinkOption.NOFOLLOW_LINKS)) {
+                bytes = input.readNBytes(MAX_MANIFEST_BYTES + 1);
+            }
+            if (bytes.length > MAX_MANIFEST_BYTES) return new ManifestRead(List.of(), false);
+            List<MirrorBackupEntry> entries = GSON.fromJson(new String(bytes, StandardCharsets.UTF_8), MANIFEST_TYPE);
             if (entries == null) return new ManifestRead(List.of(), false);
             List<MirrorBackupEntry> safe = entries.stream().filter(this::validEntry)
                     .filter(entry -> safeBackupPath(entry.filename()) != null).toList();
@@ -191,13 +223,8 @@ final class BackupMirrorService {
 
     private void writeManifest(List<MirrorBackupEntry> entries) throws IOException {
         fileOps.createDirectories(root);
-        Path temporary = manifestFile().resolveSibling("manifest.json." + UUID.randomUUID() + ".tmp");
         byte[] value = GSON.toJson(entries).getBytes(StandardCharsets.UTF_8);
-        try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-            channel.write(ByteBuffer.wrap(value));
-            channel.force(true);
-        }
-        fileOps.moveReplacing(temporary, manifestFile());
+        new DurableFileOps().publish(manifestFile(), value);
     }
 
     private void forceFile(Path path) throws IOException {
@@ -231,7 +258,7 @@ final class BackupMirrorService {
 
     private String sha256(Path path) throws Exception {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        try (InputStream input = Files.newInputStream(path)) {
+        try (InputStream input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
             byte[] buffer = new byte[16_384];
             int read;
             while ((read = input.read(buffer)) >= 0) digest.update(buffer, 0, read);

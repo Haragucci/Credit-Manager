@@ -25,6 +25,7 @@ class BackupMirrorPathResolverTest {
         BackupMirrorPathResolver.Resolution allowed = resolver.resolve(primary, location, null, null,
                 temporary.resolve("independent-mirror"));
         assertTrue(allowed.enabled());
+        assertTrue(allowed.volumeStatus() == BackupMirrorPathResolver.VolumeStatus.SAME_OR_UNKNOWN_VOLUME);
         assertNotEquals(primary.toAbsolutePath().normalize(), allowed.root());
         assertFalse(allowed.root().startsWith(primary.getParent().toAbsolutePath().normalize()));
         assertFalse(allowed.root().startsWith(legacy.getParent().toAbsolutePath().normalize()));

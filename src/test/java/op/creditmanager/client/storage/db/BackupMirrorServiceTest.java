@@ -12,6 +12,7 @@ import java.util.HexFormat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class BackupMirrorServiceTest {
     @TempDir Path temporary;
@@ -47,6 +48,47 @@ class BackupMirrorServiceTest {
         assertTrue(service.mirror(first, entry(first, "same.zip", 1L)).success());
         assertFalse(service.mirror(second, entry(second, "same.zip", 2L)).success());
         assertEquals("one", Files.readString(service.root().resolve("backups").resolve("same.zip")));
+    }
+
+    @Test
+    void invalidManifestBlocksNewMirrorPublishWithoutChangingExistingCopies() throws Exception {
+        BackupMirrorService service = new BackupMirrorService(temporary.resolve("mirror"), new RecoveryFileOps());
+        Path source = temporary.resolve("source.zip");
+        Files.writeString(source, "validated-backup");
+        assertTrue(service.mirror(source, entry(source, "first.zip", 1L)).success());
+        Path manifest = service.root().resolve("manifest.json");
+        Files.writeString(manifest, "invalid-json");
+
+        assertFalse(service.mirror(source, entry(source, "second.zip", 2L)).success());
+
+        assertEquals("invalid-json", Files.readString(manifest));
+        assertEquals("validated-backup", Files.readString(service.root().resolve("backups/first.zip")));
+        assertFalse(Files.exists(service.root().resolve("backups/second.zip")));
+    }
+
+    @Test
+    void unsafeBackupDirectoryCannotBeReportedAsEmpty() throws Exception {
+        BackupMirrorService service = new BackupMirrorService(temporary.resolve("mirror"), new RecoveryFileOps());
+        Files.createDirectories(service.root());
+        Files.writeString(service.root().resolve("backups"), "not-a-directory");
+        assertTrue(service.hasEvidence());
+        assertThrows(IllegalStateException.class, service::candidateFiles);
+    }
+
+    @Test
+    void symbolicBackupArtifactCannotBeSilentlySkippedOrFollowed() throws Exception {
+        BackupMirrorService service = new BackupMirrorService(temporary.resolve("mirror"), new RecoveryFileOps());
+        Path backupDirectory = service.root().resolve("backups");
+        Files.createDirectories(backupDirectory);
+        Path outside = temporary.resolve("outside.zip");
+        Files.writeString(outside, "protected");
+        try {
+            Files.createSymbolicLink(backupDirectory.resolve("linked.zip"), outside);
+        } catch (UnsupportedOperationException | java.io.IOException | SecurityException exception) {
+            org.junit.jupiter.api.Assumptions.assumeTrue(false, "Symbolic links are not available: " + exception.getMessage());
+        }
+        assertThrows(IllegalStateException.class, service::candidateFiles);
+        assertEquals("protected", Files.readString(outside));
     }
 
     @Test

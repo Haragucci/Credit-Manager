@@ -16,7 +16,9 @@ import op.creditmanager.client.model.TransactionEntry;
 import op.creditmanager.client.search.DealSearchText;
 import op.creditmanager.client.search.PaylogSearchText;
 import op.creditmanager.client.storage.DataHealth;
+import op.creditmanager.client.storage.DurableFileOps;
 import op.creditmanager.client.storage.FileManager;
+import op.creditmanager.client.storage.StorageConfigManager;
 import op.creditmanager.client.storage.db.dao.DatabaseMetadataDao;
 import op.creditmanager.client.storage.db.dao.PaylogSearchTokenDao;
 import op.creditmanager.client.storage.db.schema.DatabaseSchemaManager;
@@ -37,6 +39,7 @@ import op.creditmanager.client.storage.db.DatabaseManager.ManualBackupResult;
 import op.creditmanager.client.storage.db.DatabaseManager.MutationCommitReceipt;
 import op.creditmanager.client.storage.db.DatabaseManager.QueryPage;
 import op.creditmanager.client.storage.db.DatabaseManager.StatisticsEventSlice;
+import op.creditmanager.client.storage.db.DatabaseManager.StorageChangeResult;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -46,6 +49,7 @@ import java.io.StringWriter;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
@@ -78,6 +82,7 @@ final class DatabaseCoordinator {
     public static final int PAGE_SIZE = 500;
     private static final int ID_BATCH_SIZE = 500;
     private static final int MAX_ACTIVE_BACKUPS = 32;
+    private static final int MAX_BACKUP_SCAN_ENTRIES = 4096;
     private static final int MAX_RETIRED_BACKUPS = 64;
     private static final long MAX_RETIRED_BACKUP_BYTES = 8_589_934_592L;
     private static final String BACKUP_PROTECTION_DEGRADED_REASON = "Automatische Backup-Checkpoints sind wiederholt fehlgeschlagen; der Backup-Schutz ist degradiert.";
@@ -96,6 +101,8 @@ final class DatabaseCoordinator {
     private boolean explicitFreshBootstrap;
     private volatile Path initializedAt;
     private volatile DatabaseAvailability availability = DatabaseAvailability.UNKNOWN;
+    private volatile String recoveryMessage = "";
+    private String reportedUnavailableReason;
     private final ReentrantReadWriteLock lifecycleLock = new ReentrantReadWriteLock(true);
     private final ReentrantLock writerLock = new ReentrantLock(true);
     private final ReentrantLock backupArtifactLock = new ReentrantLock(true);
@@ -124,6 +131,7 @@ final class DatabaseCoordinator {
     }
     public DatabaseAvailability availability() { return runtimeState.availability(); }
     public boolean requiresUserRecovery() { return runtimeState.requiresUserRecovery(); }
+    public String recoveryMessage() { return recoveryMessage; }
     RuntimeDatabaseState runtimeState() { return runtimeState; }
     long openedConnectionCount() { return connections.openedConnectionCount(); }
 
@@ -143,14 +151,15 @@ final class DatabaseCoordinator {
             availability = DatabaseAvailability.UNKNOWN;
             publishRuntimeState();
             if (!FileManager.databaseAccessAllowed()) {
-                DatabaseAvailability blocked = switch (FileManager.storageAccessState()) {
-                    case SECONDARY_INSTANCE -> DatabaseAvailability.SECONDARY_INSTANCE;
-                    case STORAGE_LOCATION_UNRESOLVED -> DatabaseAvailability.STORAGE_LOCATION_UNRESOLVED;
-                    default -> DatabaseAvailability.WRITE_LOCKED;
+                DatabaseAvailability blocked = storageAvailability();
+                String reason = switch (blocked) {
+                    case SECONDARY_INSTANCE -> "CreditManager läuft bereits in einer anderen Minecraft-Instanz. Diese Instanz greift zum Schutz der Daten nicht auf die Datenbank zu.";
+                    case STORAGE_CONFIGURATION_INVALID, STORAGE_LOCATION_UNRESOLVED, STORAGE_IO_FAILED ->
+                            FileManager.storageFailureReason().isBlank()
+                                    ? "Der persistente CreditManager-Datenpfad konnte nicht sicher bestimmt oder geöffnet werden."
+                                    : FileManager.storageFailureReason();
+                    default -> "Der Datenbankzugriff ist zum Schutz der Daten gesperrt.";
                 };
-                String reason = blocked == DatabaseAvailability.SECONDARY_INSTANCE
-                        ? "CreditManager läuft bereits in einer anderen Minecraft-Instanz. Diese Instanz greift zum Schutz der Daten nicht auf die Datenbank zu."
-                        : "Der persistente CreditManager-Datenpfad konnte nicht sicher bestimmt oder geöffnet werden.";
                 markUnavailable(blocked, reason, requestedPath);
                 return;
             }
@@ -228,6 +237,7 @@ final class DatabaseCoordinator {
                 availability = DatabaseAvailability.HEALTHY;
             }
             refreshRuntimeMetadata(requestedPath);
+            if (healthy && !writeLocked) clearReportedUnavailableReason();
             } catch (StorageIdentityGuard.StorageIdentityException exception) {
             markUnavailable(DatabaseAvailability.STORAGE_IDENTITY_MISMATCH,
                     "Storage-Identität von Datenbank und Sidecar stimmt nicht überein. Kein Datenbestand wurde überschrieben.", requestedPath);
@@ -251,6 +261,12 @@ final class DatabaseCoordinator {
                 handlePhysicalCorruption(exception, requestedPath);
                 return;
             }
+            StorageFailureClassifier.Failure storageFailure = new StorageFailureClassifier().classify(exception);
+            if (storageFailure.kind() != StorageFailureClassifier.Kind.UNKNOWN) {
+                markUnavailable(DatabaseAvailability.WRITE_LOCKED, storageFailure.message(), requestedPath);
+                CreditManagerClient.LOGGER.error("CreditManager database startup stopped by {}", storageFailure.kind(), exception);
+                return;
+            }
             healthy = false;
             writeLocked = true;
             availability = DatabaseAvailability.WRITE_LOCKED;
@@ -272,8 +288,23 @@ final class DatabaseCoordinator {
         availability = state;
         initialized = true;
         initializedAt = requestedPath;
-        DataHealth.reportRecoveryRequired(reason);
+        setUnavailableReason(reason);
         publishRuntimeState();
+    }
+
+    private void setUnavailableReason(String reason) {
+        if (reportedUnavailableReason != null && !reportedUnavailableReason.equals(reason)) {
+            DataHealth.clearReason(reportedUnavailableReason);
+        }
+        reportedUnavailableReason = reason;
+        recoveryMessage = reason == null ? "" : reason;
+        if (reason != null && !reason.isBlank()) DataHealth.reportRecoveryRequired(reason);
+    }
+
+    private void clearReportedUnavailableReason() {
+        if (reportedUnavailableReason != null) DataHealth.clearReason(reportedUnavailableReason);
+        reportedUnavailableReason = null;
+        recoveryMessage = "";
     }
 
     private String storageInstanceKey() {
@@ -364,20 +395,39 @@ final class DatabaseCoordinator {
     }
 
     private void copyLegacyNonDatabaseArtifacts(Path sourceRoot, Path targetRoot) throws IOException {
-        try (var paths = Files.walk(sourceRoot)) {
-            for (Path source : paths.toList()) {
+        long totalBytes = 0L;
+        int count = 0;
+        try (var paths = Files.walk(sourceRoot, 9)) {
+            for (var iterator = paths.iterator(); iterator.hasNext();) {
+                Path source = iterator.next();
+                if (++count > 4096 || sourceRoot.relativize(source).getNameCount() > 8) {
+                    throw new IOException("Legacy storage migration scan limit exceeded");
+                }
                 if (Files.isSymbolicLink(source)) throw new IOException("Symbolic links are not allowed in legacy storage migration");
                 if (source.equals(sourceRoot) || Files.isDirectory(source)) continue;
+                if (!Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("Non-regular legacy storage artifact");
+                }
                 String name = source.getFileName().toString().toLowerCase(Locale.ROOT);
                 if (name.equals("creditmanager.mv.db") || name.equals("creditmanager.trace.db")
                         || name.equals("creditmanager.lock.db") || name.equals(".creditmanager.lock") || name.endsWith(".tmp")) continue;
+                long size = Files.size(source);
+                if (size > 4L * 1024 * 1024 * 1024 - totalBytes) {
+                    throw new IOException("Legacy storage migration byte limit exceeded");
+                }
+                totalBytes += size;
                 Path relative = sourceRoot.relativize(source);
                 Path target = targetRoot.resolve(relative).normalize();
                 if (!target.startsWith(targetRoot)) throw new IOException("Unsafe legacy storage path");
-                if (Files.exists(target)) continue;
+                if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                    if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) || Files.mismatch(source, target) != -1L) {
+                        throw new IOException("Legacy artifact conflicts with a different target artifact: " + relative);
+                    }
+                    continue;
+                }
                 recoveryFileOps.createDirectories(target.getParent());
-                Path temporary = target.resolveSibling(target.getFileName() + ".legacy-migration.tmp");
-                recoveryFileOps.copy(source, temporary, StandardCopyOption.COPY_ATTRIBUTES);
+                Path temporary = target.resolveSibling(target.getFileName() + ".legacy-migration." + UUID.randomUUID() + ".tmp");
+                recoveryFileOps.copy(source, temporary);
                 try {
                     recoveryFileOps.moveWithoutReplacing(temporary, target);
                 } catch (IOException exception) {
@@ -445,12 +495,9 @@ final class DatabaseCoordinator {
 
     private long archiveIdentityForExplicitFreshBootstrap() throws IOException {
         Path sidecar = FileManager.getStorageIdentityFile();
-        if (!Files.isRegularFile(sidecar)) return 1L;
-        long generation = 1L;
-        try {
-            generation = Math.addExact(storageIdentityGuard.readSidecar(sidecar).map(StorageIdentityGuard.StorageIdentity::generation).orElse(0L), 1L);
-        } catch (RuntimeException ignored) {
-        }
+        if (!Files.exists(sidecar, LinkOption.NOFOLLOW_LINKS)) return 1L;
+        long generation = Math.addExact(storageIdentityGuard.readSidecar(sidecar)
+                .map(StorageIdentityGuard.StorageIdentity::generation).orElseThrow(), 1L);
         Path archive = FileManager.getRecoveryDirectory().resolve("storage-identities")
                 .resolve("storage_identity_before_fresh_" + System.currentTimeMillis() + '-' + UUID.randomUUID() + ".json");
         recoveryFileOps.moveWithoutReplacing(sidecar, archive);
@@ -554,8 +601,37 @@ final class DatabaseCoordinator {
     public boolean isSafeForWrites() { return runtimeState.safeForWrites(); }
 
     public synchronized boolean recheckAndRepair() {
+        return recheckAndRepair(null, null, null);
+    }
+
+    synchronized boolean recheckAndRepair(StorageConfigManager configManager, Path gameDirectory,
+                                          Map<String, String> properties) {
         if (availability == DatabaseAvailability.SECONDARY_INSTANCE) {
-            if (!FileManager.retryStorageLease()) return false;
+            if (!FileManager.retryStorageLease()) {
+                String reason = FileManager.storageFailureReason();
+                DatabaseAvailability storageAvailability = storageAvailability();
+                if (storageAvailability == DatabaseAvailability.SECONDARY_INSTANCE) {
+                    recoveryMessage = reason;
+                    publishRuntimeState();
+                } else {
+                    markUnavailable(storageAvailability, reason, FileManager.getDatabaseFile().toAbsolutePath());
+                }
+                return false;
+            }
+            initialized = false;
+            initializedAt = null;
+            availability = DatabaseAvailability.UNKNOWN;
+        } else if (availability == DatabaseAvailability.STORAGE_LOCATION_UNRESOLVED
+                || availability == DatabaseAvailability.STORAGE_CONFIGURATION_INVALID
+                || availability == DatabaseAvailability.STORAGE_IO_FAILED) {
+            FileManager.StorageRetryResult retry = configManager == null
+                    ? FileManager.retryStorageResolution()
+                    : FileManager.retryStorageResolution(configManager, gameDirectory, properties);
+            if (!retry.success()) {
+                recoveryMessage = retry.message();
+                publishRuntimeState();
+                return false;
+            }
             initialized = false;
             initializedAt = null;
             availability = DatabaseAvailability.UNKNOWN;
@@ -567,6 +643,323 @@ final class DatabaseCoordinator {
         initialize();
         if (!isHealthy()) return false;
         return runHealthCheck().stream().noneMatch(record -> "ERROR".equals(record.severity()) && "OPEN".equals(record.status()));
+    }
+
+    private DatabaseAvailability storageAvailability() {
+        return switch (FileManager.storageAccessState()) {
+            case SECONDARY_INSTANCE -> DatabaseAvailability.SECONDARY_INSTANCE;
+            case STORAGE_CONFIGURATION_INVALID -> DatabaseAvailability.STORAGE_CONFIGURATION_INVALID;
+            case STORAGE_LOCATION_UNRESOLVED -> DatabaseAvailability.STORAGE_LOCATION_UNRESOLVED;
+            case STORAGE_IO_FAILED -> DatabaseAvailability.STORAGE_IO_FAILED;
+            default -> DatabaseAvailability.WRITE_LOCKED;
+        };
+    }
+
+    public synchronized StorageChangeResult applyStorageConfiguration(FileManager.PreparedStorage prepared,
+                                                                      StorageConfigManager configManager,
+                                                                      boolean pathChanged) {
+        Path previousRoot = FileManager.getDataDirectory();
+        DatabaseAvailability previousAvailability = availability();
+        boolean sourceHealthy = isHealthy();
+        boolean migrated = false;
+        FileManager.StorageTransition transition = null;
+        backupArtifactLock.lock();
+        lifecycleLock.writeLock().lock();
+        writerLock.lock();
+        try {
+            if (recovering) {
+                return storageChangeFailure(pathChanged, false,
+                        "Eine andere Recovery-Aktion läuft bereits. Der bisherige Datenpfad bleibt aktiv.");
+            }
+            Path targetRoot = prepared.dataDirectory();
+            if (pathChanged && sourceHealthy) {
+                migrateHealthyStorage(previousRoot, targetRoot);
+                migrated = true;
+            } else if (pathChanged && requiresExistingTarget(previousAvailability)
+                    && !Files.isRegularFile(targetRoot.resolve("creditmanager.mv.db"), LinkOption.NOFOLLOW_LINKS)) {
+                return storageChangeFailure(true, false,
+                        "Der aktuelle Storage ist nicht sicher lesbar. Der neue Pfad wird deshalb nur mit einer bereits vorhandenen CreditManager-Datenbank akzeptiert.");
+            }
+
+            transition = FileManager.activatePreparedStorage(prepared);
+            resetForStorageInitialization();
+            initialize();
+            if (!isHealthy()) {
+                String reason = recoveryMessage == null || recoveryMessage.isBlank()
+                        ? "Die Datenbank im gewählten Pfad konnte nicht sicher validiert werden." : recoveryMessage;
+                return rollbackStorageChange(transition, pathChanged, migrated, reason);
+            }
+
+            StorageConfigManager.SaveResult saved = configManager.save(prepared.config());
+            if (!saved.success()) {
+                return rollbackStorageChange(transition, pathChanged, migrated,
+                        saved.message() + " Der bisherige Datenpfad bleibt aktiv.");
+            }
+
+            if (migrated) {
+                try {
+                    new StorageMigrationJournal(previousRoot).markCommitted(previousRoot, targetRoot);
+                } catch (IOException exception) {
+                    CreditManagerClient.LOGGER.warn("Storage migration committed but its journal could not be finalized", exception);
+                }
+            }
+
+            FileManager.LeaseReleaseResult release = transition.commit();
+            transition = null;
+            String message = migrated
+                    ? "Datenpfad wurde mit validierter Datenkopie und Storage-Identität sicher umgestellt."
+                    : pathChanged
+                    ? "Datenpfad wurde übernommen und die Datenbank erfolgreich validiert."
+                    : "Storage-Konfiguration wurde gespeichert und die Datenbank erneut validiert.";
+            if (!release.success()) {
+                message += " Der vorherige Lease bleibt vorsorglich bis zum Shutdown gehalten: " + release.message();
+            }
+            return new StorageChangeResult(true, pathChanged, migrated, FileManager.storageAccessState(),
+                    FileManager.getDataDirectory(), message);
+        } catch (Exception exception) {
+            CreditManagerClient.LOGGER.error("CreditManager storage change failed; previous storage remains authoritative", exception);
+            String message = "Der Datenpfad konnte nicht sicher umgestellt werden: " + safe(exception.getMessage());
+            if (transition != null) return rollbackStorageChange(transition, pathChanged, migrated, message);
+            recoveryMessage = message;
+            return storageChangeFailure(pathChanged, migrated, message);
+        } finally {
+            prepared.close();
+            writerLock.unlock();
+            lifecycleLock.writeLock().unlock();
+            backupArtifactLock.unlock();
+        }
+    }
+
+    private boolean requiresExistingTarget(DatabaseAvailability previousAvailability) {
+        return previousAvailability != DatabaseAvailability.STORAGE_LOCATION_UNRESOLVED
+                && previousAvailability != DatabaseAvailability.STORAGE_CONFIGURATION_INVALID;
+    }
+
+    private StorageChangeResult rollbackStorageChange(FileManager.StorageTransition transition,
+                                                      boolean pathChanged, boolean migrated, String reason) {
+        FileManager.LeaseReleaseResult rollback = transition.rollback();
+        resetForStorageInitialization();
+        initialize();
+        String message = reason;
+        if (!rollback.success()) {
+            message += " Der neue Lease konnte nicht vollständig freigegeben werden und bleibt bis zum Shutdown erhalten: "
+                    + rollback.message();
+        }
+        recoveryMessage = message;
+        return storageChangeFailure(pathChanged, migrated, message);
+    }
+
+    private StorageChangeResult storageChangeFailure(boolean pathChanged, boolean migrated, String message) {
+        return new StorageChangeResult(false, pathChanged, migrated, FileManager.storageAccessState(),
+                FileManager.getDataDirectory(), message);
+    }
+
+    private void resetForStorageInitialization() {
+        initialized = false;
+        initializedAt = null;
+        healthy = true;
+        writeLocked = false;
+        openHealthError = false;
+        currentRevision = 0L;
+        availability = DatabaseAvailability.UNKNOWN;
+        publishRuntimeState();
+    }
+
+    private void migrateHealthyStorage(Path sourceRoot, Path targetRoot) throws Exception {
+        if (sourceRoot == null || targetRoot == null || sourceRoot.equals(targetRoot)) return;
+        StorageMigrationJournal journal = new StorageMigrationJournal(sourceRoot);
+        if (!isEmptyMigrationTarget(targetRoot)) {
+            StorageMigrationJournal.State existing = journal.read();
+            if (!journal.reusable(existing, sourceRoot, targetRoot)
+                    || !sameDatabaseHistory(sourceRoot.resolve("creditmanager.mv.db"), targetRoot.resolve("creditmanager.mv.db"))
+                    || Files.mismatch(sourceRoot.resolve("storage_identity.json"), targetRoot.resolve("storage_identity.json")) != -1L) {
+                throw new IOException("Der neue Datenpfad enthält andere oder unbestätigte Daten. Es wurde nichts überschrieben.");
+            }
+            return;
+        }
+        requireEmptyMigrationTarget(targetRoot);
+        new StorageMigrationSpaceCheck().requireCapacity(sourceRoot, targetRoot,
+                migrationSourceBytes(sourceRoot), Files.size(sourceRoot.resolve("creditmanager.mv.db")));
+        StorageMigrationJournal.State migrationState = journal.begin(sourceRoot, targetRoot);
+        Path migrationArchiveRoot = sourceRoot.resolve("recovery").resolve("storage-path-migration");
+        recoveryFileOps.createDirectories(migrationArchiveRoot);
+        Path safetyArchive = migrationArchiveRoot.resolve("creditmanager_storage_migration_"
+                + System.currentTimeMillis() + '-' + UUID.randomUUID() + ".zip");
+        try (Connection connection = connection(); Statement statement = connection.createStatement()) {
+            statement.execute("BACKUP TO '" + escapeSqlLiteral(safetyArchive.toAbsolutePath().normalize().toString()) + "'");
+        }
+        BackupValidation sourceValidation = validateBackup(safetyArchive);
+        if (!sourceValidation.valid() || sourceValidation.schemaVersion() != SCHEMA_VERSION) {
+            throw new IOException("Das Sicherheitsbackup des bisherigen Datenpfads konnte nicht validiert werden.");
+        }
+
+        Path staging = targetRoot.resolveSibling(targetRoot.getFileName() + ".creditmanager-migration-" + UUID.randomUUID());
+        List<String> published = new ArrayList<>();
+        try {
+            Files.createDirectory(staging);
+            copyStorageArtifacts(sourceRoot, staging);
+            Path extraction = staging.resolve(".database-extract");
+            Path extractedRoot = extractBackup(safetyArchive, extraction);
+            Path extractedDatabase = findDatabaseFile(extractedRoot);
+            if (extractedDatabase == null) throw new IOException("Das Sicherheitsbackup enthält keine eindeutige Datenbank.");
+            Path stagedDatabase = staging.resolve("creditmanager.mv.db");
+            recoveryFileOps.copy(extractedDatabase, stagedDatabase, StandardCopyOption.COPY_ATTRIBUTES);
+            if (!sha256File(extractedDatabase).equals(sha256File(stagedDatabase))) {
+                throw new IOException("Die kopierte Datenbank stimmt nicht mit dem Sicherheitsbackup überein.");
+            }
+            deleteTemporaryTree(extraction);
+            validateMigratedStorage(staging, sourceValidation);
+
+            try (var children = Files.list(staging)) {
+                int count = 0;
+                for (var iterator = children.iterator(); iterator.hasNext();) {
+                    if (++count > 512) throw new IOException("Storage migration publish entry limit exceeded");
+                    Path child = iterator.next();
+                    Path target = targetRoot.resolve(child.getFileName().toString());
+                    moveWithoutReplacing(child, target);
+                    published.add(child.getFileName().toString());
+                }
+            }
+            validateMigratedStorage(targetRoot, sourceValidation);
+            journal.markPublished(migrationState, sourceRoot, targetRoot);
+            Files.deleteIfExists(staging);
+        } catch (Exception failure) {
+            preserveFailedMigration(targetRoot, staging, published, failure);
+            throw failure;
+        }
+    }
+
+    private void requireEmptyMigrationTarget(Path targetRoot) throws IOException {
+        if (!isEmptyMigrationTarget(targetRoot)) {
+            throw new IOException("Der neue Datenpfad ist nicht leer. Zum Schutz vorhandener Daten wurde nichts überschrieben.");
+        }
+    }
+
+    private boolean isEmptyMigrationTarget(Path targetRoot) throws IOException {
+        try (var children = Files.list(targetRoot)) {
+            return children.allMatch(path -> path.getFileName().toString().equals(".creditmanager.lock")
+                    && !Files.isSymbolicLink(path) && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS));
+        }
+    }
+
+    private long migrationSourceBytes(Path sourceRoot) throws IOException {
+        long total = 0L;
+        int count = 0;
+        try (var paths = Files.walk(sourceRoot, 13)) {
+            for (var iterator = paths.iterator(); iterator.hasNext();) {
+                Path path = iterator.next();
+                if (++count > 16_384 || sourceRoot.relativize(path).getNameCount() > 12) {
+                    throw new IOException("Storage migration capacity scan limit exceeded");
+                }
+                if (Files.isSymbolicLink(path)) throw new IOException("Storage migration source contains a symbolic link");
+                if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) continue;
+                if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("Storage migration source contains an unsupported artifact");
+                }
+                long size = Files.size(path);
+                if (size > Long.MAX_VALUE - total) throw new IOException("Storage migration capacity overflowed");
+                total += size;
+            }
+        }
+        return total;
+    }
+
+    private void copyStorageArtifacts(Path sourceRoot, Path staging) throws IOException {
+        long copiedBytes = 0L;
+        int count = 0;
+        try (var paths = Files.walk(sourceRoot, 13)) {
+            for (var iterator = paths.iterator(); iterator.hasNext();) {
+                Path source = iterator.next();
+                if (++count > 16_384 || sourceRoot.relativize(source).getNameCount() > 12) {
+                    throw new IOException("Storage migration scan limit exceeded");
+                }
+                if (source.equals(sourceRoot)) continue;
+                if (Files.isSymbolicLink(source)) {
+                    throw new IOException("Symbolische Links sind bei einer Storage-Migration nicht zulässig.");
+                }
+                Path relative = sourceRoot.relativize(source);
+                if (excludedMigrationArtifact(relative)) continue;
+                Path target = staging.resolve(relative).normalize();
+                if (!target.startsWith(staging)) throw new IOException("Unsicherer relativer Pfad bei der Storage-Migration.");
+                if (Files.isDirectory(source, LinkOption.NOFOLLOW_LINKS)) {
+                    recoveryFileOps.createDirectories(target);
+                } else if (Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) {
+                    long size = Files.size(source);
+                    if (size > 64L * 1024 * 1024 * 1024 - copiedBytes) {
+                        throw new IOException("Storage migration byte limit exceeded");
+                    }
+                    copiedBytes += size;
+                    recoveryFileOps.createDirectories(target.getParent());
+                    recoveryFileOps.copy(source, target);
+                    if (!sha256File(source).equals(sha256File(target))) {
+                        throw new IOException("Prüfsummenfehler beim Kopieren von " + relative);
+                    }
+                } else {
+                    throw new IOException("Nicht unterstütztes Storage-Artefakt: " + relative);
+                }
+            }
+        }
+    }
+
+    private boolean excludedMigrationArtifact(Path relative) {
+        String name = relative.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (name.endsWith(".tmp") || name.equals(".creditmanager.lock")
+                || name.equals("storage-path-migration-journal.json")) return true;
+        return relative.getNameCount() == 1 && (name.equals("creditmanager.mv.db")
+                || name.equals("creditmanager.trace.db") || name.equals("creditmanager.lock.db"));
+    }
+
+    private void validateMigratedStorage(Path root, BackupValidation expected) throws Exception {
+        Path database = root.resolve("creditmanager.mv.db");
+        BackupValidation actual = validateDatabaseFile(database, true, false);
+        if (!sameBackupState(expected, actual)) {
+            throw new IOException("Die migrierte Datenbank weicht vom validierten Sicherheitsbackup ab.");
+        }
+        Path base = root.resolve("creditmanager");
+        try (Connection connection = connections.openExistingReadOnly(base)) {
+            StorageIdentityGuard.Inspection identity = storageIdentityGuard.inspect(connection,
+                    root.resolve("storage_identity.json"));
+            if (identity.status() != StorageIdentityGuard.IdentityStatus.MATCH) {
+                throw new IOException("Die Storage-Identität der migrierten Datenbank konnte nicht bestätigt werden.");
+            }
+        }
+    }
+
+    private boolean sameBackupState(BackupValidation expected, BackupValidation actual) {
+        return expected.valid() && actual.valid() && expected.schemaVersion() == actual.schemaVersion()
+                && expected.revision() == actual.revision()
+                && expected.creditCount() == actual.creditCount()
+                && expected.paymentCount() == actual.paymentCount()
+                && expected.paylogCount() == actual.paylogCount()
+                && expected.eventCount() == actual.eventCount()
+                && Objects.equals(expected.storageUuid(), actual.storageUuid())
+                && expected.generation() == actual.generation();
+    }
+
+    private void preserveFailedMigration(Path targetRoot, Path staging, List<String> published,
+                                         Exception failure) {
+        Path preserved = targetRoot.resolveSibling(targetRoot.getFileName() + ".failed-migration-" + UUID.randomUUID());
+        try {
+            recoveryFileOps.createDirectories(preserved);
+            Path publishedRoot = preserved.resolve("published");
+            for (String name : published) {
+                Path source = targetRoot.resolve(name);
+                if (Files.exists(source, LinkOption.NOFOLLOW_LINKS)) {
+                    moveWithoutReplacing(source, publishedRoot.resolve(name));
+                }
+            }
+            if (Files.exists(staging, LinkOption.NOFOLLOW_LINKS)) {
+                moveWithoutReplacing(staging, preserved.resolve("staging"));
+            }
+            Map<String, String> manifest = new LinkedHashMap<>();
+            manifest.put("created_at", String.valueOf(System.currentTimeMillis()));
+            manifest.put("target", targetRoot.toString());
+            manifest.put("error_type", failure.getClass().getName());
+            manifest.put("error_message", safe(failure.getMessage()));
+            recoveryFileOps.writeString(preserved.resolve("failure.json"), GSON.toJson(manifest), StandardCharsets.UTF_8);
+        } catch (Exception preservationFailure) {
+            failure.addSuppressed(preservationFailure);
+        }
     }
     public long revision() {
         RuntimeDatabaseState state = runtimeState;
@@ -1282,7 +1675,9 @@ final class DatabaseCoordinator {
         Path source = FileManager.getDataDirectory().resolve(name);
         if (!Files.isRegularFile(source)) return;
         try { moveWithoutReplacing(source, quarantine.resolve(source.getFileName() + "." + UUID.randomUUID())); }
-        catch (IOException ignored) { }
+        catch (IOException exception) {
+            CreditManagerClient.LOGGER.warn("Could not quarantine CreditManager database sidecar {}", name, exception);
+        }
     }
 
     private void writeQuarantineManifest(Path quarantined, String reason, Throwable error, String outcome) {
@@ -1301,7 +1696,7 @@ final class DatabaseCoordinator {
                 manifest.put("stacktrace", writer.toString());
             }
             Path manifestFile = quarantined.resolveSibling(quarantined.getFileName() + ".manifest.json");
-            Files.writeString(manifestFile, GSON.toJson(manifest), StandardCharsets.UTF_8);
+            new DurableFileOps().publish(manifestFile, GSON.toJson(manifest).getBytes(StandardCharsets.UTF_8));
         } catch (IOException manifestFailure) {
             CreditManagerClient.LOGGER.warn("Could not write CreditManager quarantine manifest", manifestFailure);
         }
@@ -1623,7 +2018,7 @@ final class DatabaseCoordinator {
     private void writeBackupManifest(List<BackupManifestEntry> entries) throws IOException {
         Path manifest = FileManager.getBackupManifestFile();
         recoveryFileOps.createDirectories(manifest.getParent());
-        Path temporary = manifest.resolveSibling(manifest.getFileName() + ".tmp");
+        Path temporary = manifest.resolveSibling(manifest.getFileName() + "." + UUID.randomUUID() + ".tmp");
         recoveryFileOps.writeString(temporary, GSON.toJson(entries), StandardCharsets.UTF_8);
         recoveryFileOps.moveReplacing(temporary, manifest);
     }
@@ -1636,9 +2031,14 @@ final class DatabaseCoordinator {
         if (root == null || !Files.exists(root)) return;
         try (var files = Files.walk(root)) {
             files.sorted(Comparator.reverseOrder()).forEach(path -> {
-                try { Files.deleteIfExists(path); } catch (IOException ignored) { }
+                try { Files.deleteIfExists(path); }
+                catch (IOException exception) {
+                    CreditManagerClient.LOGGER.warn("Could not remove CreditManager temporary recovery artifact {}", path, exception);
+                }
             });
-        } catch (IOException ignored) { }
+        } catch (IOException exception) {
+            CreditManagerClient.LOGGER.warn("Could not inspect CreditManager temporary recovery tree {}", root, exception);
+        }
     }
 
     private long modifiedAt(Path path) {
@@ -1800,7 +2200,7 @@ final class DatabaseCoordinator {
             try (Connection connection = connection()) {
                 beginConsistentRead(connection);
                 List<CreditEventEntry> matching = new ArrayList<>();
-                String rangeSql = "SELECT * FROM credit_events WHERE created_at>=? AND created_at<=? AND (LOWER(creditor)=? OR LOWER(debtor)=?) ORDER BY created_at,id";
+                String rangeSql = "SELECT * FROM credit_events WHERE created_at>=? AND created_at<=? AND (LOWER(creditor)=? OR LOWER(debtor)=?)";
                 try (PreparedStatement statement = connection.prepareStatement(rangeSql)) {
                     statement.setLong(1, Math.max(0L, fromInclusive));
                     statement.setLong(2, toInclusive);
@@ -1810,6 +2210,8 @@ final class DatabaseCoordinator {
                         while (result.next()) matching.add(readEvent(result));
                     }
                 }
+                matching.sort(Comparator.comparingLong(CreditEventEntry::getTimestamp)
+                        .thenComparing(event -> event.getId().toString()));
                 Set<UUID> inactive = new HashSet<>();
                 String stateSql = "SELECT credit_id,event_type FROM (SELECT credit_id,event_type,ROW_NUMBER() OVER(PARTITION BY credit_id ORDER BY created_at DESC,id DESC) row_number FROM credit_events WHERE created_at<=? AND (LOWER(creditor)=? OR LOWER(debtor)=?) AND event_type IN ('CREDIT_DELETED','CREDIT_ARCHIVED','CREDIT_REACTIVATED')) latest WHERE row_number=1 AND event_type IN ('CREDIT_DELETED','CREDIT_ARCHIVED')";
                 try (PreparedStatement statement = connection.prepareStatement(stateSql)) {
@@ -1853,7 +2255,7 @@ final class DatabaseCoordinator {
             manifest.put("sha256", sha256File(target));
             manifest.put("size", fileSize(target));
             Path manifestFile = target.resolveSibling(target.getFileName() + ".manifest.json");
-            Path temporary = manifestFile.resolveSibling(manifestFile.getFileName() + ".tmp");
+            Path temporary = manifestFile.resolveSibling(manifestFile.getFileName() + "." + UUID.randomUUID() + ".tmp");
             recoveryFileOps.writeString(temporary, GSON.toJson(manifest), StandardCharsets.UTF_8);
             recoveryFileOps.moveReplacing(temporary, manifestFile);
             return target;
@@ -2336,16 +2738,11 @@ final class DatabaseCoordinator {
 
     private List<BackupManifestEntry> discoverBackups() {
         Path directory = FileManager.getBackupDirectory().toAbsolutePath().normalize();
-        if (!Files.isDirectory(directory)) return List.of();
         Map<String, BackupManifestEntry> indexed = new LinkedHashMap<>();
         for (BackupManifestEntry entry : readBackupManifest()) indexed.putIfAbsent(entry.fileName(), entry);
         List<BackupManifestEntry> discovered = new ArrayList<>();
-        try (var files = Files.list(directory)) {
-            for (Path candidate : files.filter(Files::isRegularFile)
-                    .filter(path -> {
-                        String name = path.getFileName().toString().toLowerCase(Locale.ROOT);
-                        return name.endsWith(".zip") || name.endsWith(".mv.db");
-                    }).toList()) {
+        try {
+            for (Path candidate : listBackupFiles(directory)) {
                 String name = candidate.getFileName().toString();
                 BackupManifestEntry old = indexed.get(name);
                 boolean recoverySnapshotName = name.toLowerCase(Locale.ROOT).startsWith("creditmanager_recovery_snapshot_");
@@ -2403,7 +2800,8 @@ final class DatabaseCoordinator {
         BackupMirrorService mirror = mirrorService();
         if (!mirror.enabled()) return List.of();
         Map<String, BackupMirrorService.MirrorBackupEntry> indexed = new LinkedHashMap<>();
-        for (BackupMirrorService.MirrorBackupEntry entry : mirror.readManifest().entries()) indexed.putIfAbsent(entry.filename(), entry);
+        BackupMirrorService.ManifestRead mirrorManifest = mirror.readManifest();
+        for (BackupMirrorService.MirrorBackupEntry entry : mirrorManifest.entries()) indexed.putIfAbsent(entry.filename(), entry);
         List<BackupCandidate> discovered = new ArrayList<>();
         List<BackupMirrorService.MirrorBackupEntry> rebuilt = new ArrayList<>();
         for (Path candidate : mirror.candidateFiles()) {
@@ -2428,10 +2826,14 @@ final class DatabaseCoordinator {
             discovered.add(new BackupCandidate(entry, candidate, BackupSource.MIRROR,
                     mirrorEntry.storageUuid(), mirrorEntry.generation()));
         }
-        try {
-            mirror.rebuildManifest(rebuilt);
-        } catch (IOException exception) {
-            CreditManagerClient.LOGGER.warn("Could not rebuild CreditManager mirror manifest", exception);
+        if (mirrorManifest.valid()) {
+            try {
+                mirror.rebuildManifest(rebuilt);
+            } catch (IOException exception) {
+                CreditManagerClient.LOGGER.warn("Could not rebuild CreditManager mirror manifest", exception);
+            }
+        } else {
+            CreditManagerClient.LOGGER.warn("CreditManager mirror manifest is invalid; preserving it for recovery");
         }
         discovered.sort(Comparator.comparingLong((BackupCandidate value) -> value.entry().revision()).reversed()
                 .thenComparing(Comparator.comparingLong((BackupCandidate value) -> value.entry().createdAt()).reversed()));
@@ -2470,15 +2872,9 @@ final class DatabaseCoordinator {
     }
 
     private void pruneRetiredBackups(Path archiveDirectory) {
-        if (!Files.isDirectory(archiveDirectory)) return;
-        try (var files = Files.list(archiveDirectory)) {
-            List<Path> candidates = files.filter(Files::isRegularFile)
-                    .filter(path -> {
-                        String name = path.getFileName().toString().toLowerCase(Locale.ROOT);
-                        return name.endsWith(".zip") || name.endsWith(".mv.db");
-                    })
-                    .sorted(Comparator.comparingLong(this::modifiedAt).reversed())
-                    .toList();
+        try {
+            List<Path> candidates = new ArrayList<>(listBackupFiles(archiveDirectory));
+            candidates.sort(Comparator.comparingLong(this::modifiedAt).reversed());
             Path protectedHealthy = null;
             Path protectedSnapshot = null;
             for (Path candidate : candidates) {
@@ -2516,6 +2912,27 @@ final class DatabaseCoordinator {
         } catch (IOException exception) {
             CreditManagerClient.LOGGER.warn("Could not enforce retired CreditManager backup retention", exception);
         }
+    }
+
+    static List<Path> listBackupFiles(Path directory) throws IOException {
+        if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) return List.of();
+        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Backup directory is not a safe directory");
+        }
+        List<Path> result = new ArrayList<>();
+        try (var entries = Files.newDirectoryStream(directory)) {
+            int count = 0;
+            for (Path path : entries) {
+                if (++count > MAX_BACKUP_SCAN_ENTRIES) throw new IOException("Backup directory scan limit exceeded");
+                String name = path.getFileName().toString().toLowerCase(Locale.ROOT);
+                if (!name.endsWith(".zip") && !name.endsWith(".mv.db")) continue;
+                if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("Backup artifact is not a safe regular file: " + path.getFileName());
+                }
+                result.add(path);
+            }
+        }
+        return List.copyOf(result);
     }
 
     private Path safeBackupPath(String fileName) {

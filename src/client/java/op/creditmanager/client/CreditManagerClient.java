@@ -34,7 +34,7 @@ public class CreditManagerClient implements ClientModInitializer {
 
     private static CreditManager creditManager;
     private static CreditRepository creditRepository;
-    private static PaymentDetector paymentDetector;
+    private static volatile PaymentDetector paymentDetector;
     private static volatile boolean shuttingDown;
 
     @Override
@@ -121,8 +121,10 @@ public class CreditManagerClient implements ClientModInitializer {
                 LOGGER.error("[CreditManager] Kritische Recovery-Aktion lief beim Shutdown weiter; der Storage-Lease bleibt bis zum JVM-Ende gehalten.");
             } else if (!result.backupFlushed()) {
                 LOGGER.warn("[CreditManager] Finaler Backup-Checkpoint konnte innerhalb des Shutdown-Limits nicht bestätigt werden; der Storage-Lease bleibt bis zum JVM-Ende gehalten.");
-            } else if (!result.queriesStopped() || !result.skinFlushed()) {
-                LOGGER.warn("[CreditManager] Hintergrund-Worker konnten beim Shutdown nicht vollständig beendet werden; der Storage-Lease bleibt bis zum JVM-Ende gehalten.");
+            } else if (!result.queriesStopped()) {
+                LOGGER.warn("[CreditManager] Datenbank-Abfragen konnten beim Shutdown nicht vollständig beendet werden; der Storage-Lease bleibt bis zum JVM-Ende gehalten.");
+            } else if (!result.skinFlushed()) {
+                LOGGER.warn("[CreditManager] Der optionale Skin-Cache konnte beim Shutdown nicht vollständig beendet werden; die Datenbank-Finalisierung bleibt davon unabhängig.");
             }
         });
 
@@ -135,7 +137,7 @@ public class CreditManagerClient implements ClientModInitializer {
                 client.getCurrentServerEntry() == null ? null : client.getCurrentServerEntry().address);
     }
 
-    public static boolean rebindAfterStorageRecovery() {
+    public static synchronized boolean rebindAfterStorageRecovery() {
         if (shuttingDown || creditManager == null || creditRepository == null
                 || !DatabaseManager.getInstance().isHealthy()) {
             paymentDetector = null;

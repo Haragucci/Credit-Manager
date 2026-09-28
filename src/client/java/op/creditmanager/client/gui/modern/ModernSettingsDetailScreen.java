@@ -3,7 +3,9 @@ package op.creditmanager.client.gui.modern;
 import net.minecraft.client.gui.Click;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.text.Text;
+import op.creditmanager.client.CreditManagerClient;
 import op.creditmanager.client.config.ClientConfigManager;
 import op.creditmanager.client.config.GuiFontMode;
 import op.creditmanager.client.config.PaylogAutoLinkMode;
@@ -12,6 +14,12 @@ import op.creditmanager.client.gui.modern.theme.ColorUtil;
 import op.creditmanager.client.gui.modern.theme.ModernThemeMode;
 import op.creditmanager.client.gui.modern.theme.ModernThemePalette;
 import op.creditmanager.client.gui.modern.widget.ModernScrollArea;
+import op.creditmanager.client.gui.modern.recovery.RecoveryActionController;
+import op.creditmanager.client.gui.modern.recovery.RecoveryActionExecutor;
+import op.creditmanager.client.gui.modern.recovery.RecoveryTechnicalFinalizer;
+import op.creditmanager.client.storage.FileManager;
+import op.creditmanager.client.storage.StorageConfig;
+import op.creditmanager.client.storage.db.DatabaseManager;
 
 import java.util.List;
 
@@ -21,6 +29,7 @@ public class ModernSettingsDetailScreen extends ModernBaseScreen {
         GUI("GUI", "Themes, Farben, Schriftart und Darstellung"),
         PAYLOGS("Paylogs", "Benachrichtigungen und Suchverhalten"),
         STATISTICS("Statistiken", "Zeitraum und Diagramm"),
+        STORAGE("Speicher & Backups", "Datenpfad, Speicherstatus und Backup-Speicher"),
         ;
 
         private final String label;
@@ -40,6 +49,9 @@ public class ModernSettingsDetailScreen extends ModernBaseScreen {
 
     private final Category category;
     private final ModernScrollArea contentScroll = new ModernScrollArea();
+    private final RecoveryActionController storageActions = new RecoveryActionController();
+    private final RecoveryTechnicalFinalizer storageTechnicalFinalizer = RecoveryTechnicalFinalizer.production();
+    private volatile String storageActionMessage = "";
     private int scrollY;
     private int scrollHeight;
 
@@ -56,6 +68,12 @@ public class ModernSettingsDetailScreen extends ModernBaseScreen {
     public ModernSettingsDetailScreen(CreditManager manager, Screen parent, Category category) {
         super(manager, parent, category.label(), "settings");
         this.category = category;
+    }
+
+    @Override
+    protected void init() {
+        super.init();
+        storageActions.reopen();
     }
 
     @Override
@@ -101,6 +119,19 @@ public class ModernSettingsDetailScreen extends ModernBaseScreen {
             case STATISTICS -> List.of(
                     new SettingOption("Standard-Zeitraum", periodLabel(ClientConfigManager.getStatisticsDefaultPeriodDays())),
                     new SettingOption("Statistik öffnen", "Diagramm & Filter"));
+            case STORAGE -> {
+                FileManager.StorageDiagnostics diagnostics = FileManager.storageDiagnostics();
+                yield List.of(
+                        new SettingOption("Modus", diagnostics.mode() == op.creditmanager.client.storage.StorageConfig.Mode.AUTO
+                                ? "Automatisch" : "Eigener Pfad"),
+                        new SettingOption("Aktiver Datenpfad", path(diagnostics.activePath())),
+                        new SettingOption("Speicherpfad ändern", "Öffnen"),
+                        new SettingOption("Resolution Source", value(diagnostics.source())),
+                        new SettingOption("Storage State", diagnostics.accessState().name()),
+                        new SettingOption("Backup-Mirror", diagnostics.backupMirrorPath() == null
+                                ? diagnostics.backupMirrorStatus() : diagnostics.backupMirrorPath().toString()),
+                        new SettingOption("Speicher erneut prüfen", storageActions.isRunning() ? "Prüfung läuft…" : "Starten"));
+            }
         };
     }
 
@@ -125,7 +156,9 @@ public class ModernSettingsDetailScreen extends ModernBaseScreen {
                         ModernUi.contains(mouseX, mouseY, toggleX, toggleY, toggleWidth, toggleHeight));
             } else {
                 ModernUi.drawTruncated(context, textRenderer, option.label(), contentX + 10, y + 10, width - 145, theme.text);
-                ModernUi.drawGuiTextRightAligned(context, textRenderer, option.value(), contentX + width - 10, y + 10, theme.muted);
+                int valueWidth = Math.max(20, Math.min(width / 2, width - 28));
+                String displayed = textRenderer.trimToWidth(option.value(), valueWidth);
+                ModernUi.drawGuiTextRightAligned(context, textRenderer, displayed, contentX + width - 10, y + 10, theme.muted);
             }
         }
     }
@@ -187,7 +220,38 @@ public class ModernSettingsDetailScreen extends ModernBaseScreen {
                 }
             }
             case STATISTICS -> activateStatisticsOption(row);
+            case STORAGE -> activateStorageOption(row);
         }
+    }
+
+    private void activateStorageOption(int row) {
+        if (row >= 0 && row <= 5) {
+            open(new ModernStorageSettingsScreen(manager, this));
+            return;
+        }
+        if (row != 6 || storageActions.isRunning()) return;
+        FileManager.StorageDiagnostics diagnostics = FileManager.storageDiagnostics();
+        StorageConfig configuration = diagnostics.mode() == StorageConfig.Mode.AUTO
+                ? StorageConfig.auto() : StorageConfig.custom(diagnostics.customPath());
+        storageActions.start(RecoveryActionController.Action.RECHECK, () -> {
+                    DatabaseManager.StorageChangeResult result = DatabaseManager.getInstance()
+                            .applyStorageConfiguration(configuration);
+                    storageActionMessage = result.message();
+                    return result.success();
+                },
+                RecoveryActionExecutor.get(), runnable -> MinecraftClient.getInstance().execute(runnable),
+                storageTechnicalFinalizer, result -> {
+                    if (result.error() != null) CreditManagerClient.LOGGER.error("Storage recheck from settings failed", result.error());
+                    if (result.success()) {
+                        toastSuccess("Storage und Datenbank wurden erneut geprüft.");
+                    } else {
+                        String reason = result.error() instanceof RecoveryTechnicalFinalizer.TechnicalCompletionException
+                                ? result.error().getMessage() : storageActionMessage;
+                        if (reason.isBlank()) reason = DatabaseManager.getInstance().recoveryMessage();
+                        if (reason.isBlank()) reason = FileManager.storageFailureReason();
+                        toastError(reason.isBlank() ? "Storage-Prüfung ist weiterhin erforderlich." : reason);
+                    }
+                });
     }
 
     private void activateGuiOption(int row) {
@@ -226,6 +290,7 @@ public class ModernSettingsDetailScreen extends ModernBaseScreen {
 
     @Override
     protected void clearTransientState() {
+        storageActions.close();
         contentScroll.reset();
         super.clearTransientState();
     }
@@ -251,6 +316,8 @@ public class ModernSettingsDetailScreen extends ModernBaseScreen {
     }
     private String themeModeLabel(ModernThemeMode mode) { return switch (mode) { case DARK -> "Dark"; case LIGHT -> "Light"; case CUSTOM -> "Custom"; }; }
     private String periodLabel(int days) { return days == 0 ? "Alle" : days + " Tage"; }
+    private String path(java.nio.file.Path path) { return path == null ? "nicht verfügbar" : path.toString(); }
+    private String value(Object value) { return value == null ? "nicht verfügbar" : value.toString(); }
 
     private void toastSettingResult(boolean saved, String success) {
         if (saved) toastSuccess(success); else toastError("Einstellung konnte nicht gespeichert werden.");

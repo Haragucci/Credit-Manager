@@ -9,6 +9,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
@@ -40,13 +41,38 @@ final class DatabaseMigrationService {
 
     void recoverInterruptedMigration() throws IOException {
         Path journal = journalPath();
-        if (!Files.isRegularFile(journal)) return;
-        @SuppressWarnings("unchecked")
-        Map<String, String> state = GSON.fromJson(Files.readString(journal, StandardCharsets.UTF_8), Map.class);
-        if (state == null || "COMPLETED".equals(state.get("phase"))) return;
+        if (!Files.exists(journal, LinkOption.NOFOLLOW_LINKS)) return;
+        if (!Files.isRegularFile(journal, LinkOption.NOFOLLOW_LINKS) || Files.size(journal) > 65_536L) {
+            throw new IOException("Migration journal is unsafe or too large");
+        }
+        Map<String, String> state;
+        try (InputStream input = Files.newInputStream(journal, LinkOption.NOFOLLOW_LINKS)) {
+            byte[] bytes = input.readNBytes(65_537);
+            if (bytes.length > 65_536) throw new IOException("Migration journal is too large");
+            @SuppressWarnings("unchecked") Map<String, String> parsed = GSON.fromJson(new String(bytes, StandardCharsets.UTF_8), Map.class);
+            state = parsed;
+        } catch (RuntimeException exception) {
+            throw new IOException("Migration journal is invalid", exception);
+        }
+        if (state == null || state.get("phase") == null) throw new IOException("Migration journal has no valid state");
+        if ("COMPLETED".equals(state.get("phase"))) return;
         Path active = FileManager.getDatabaseStorageFile().toAbsolutePath().normalize();
         Path original = safeRecordedPath(state.get("original"));
-        if (!Files.exists(active) && original != null && Files.isRegularFile(original)) {
+        if (!active.toString().equals(state.get("active"))) throw new IOException("Migration journal targets a different database");
+        if (!Files.exists(active, LinkOption.NOFOLLOW_LINKS)) {
+            if (original == null || !Files.isRegularFile(original, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Interrupted migration has no safely identifiable original database");
+            }
+            try {
+                if (!sha256(original).equals(state.get("source_sha256"))) {
+                    throw new IOException("Interrupted migration original checksum differs from its journal");
+                }
+            } catch (java.security.NoSuchAlgorithmException exception) {
+                throw new IOException("Migration checksum is unavailable", exception);
+            } catch (Exception exception) {
+                if (exception instanceof IOException ioException) throw ioException;
+                throw new IOException("Migration checksum could not be checked", exception);
+            }
             moveWithoutReplacing(original, active);
             state.put("phase", "ROLLED_BACK_AFTER_INTERRUPTION");
             writeJournal(state);
@@ -163,7 +189,8 @@ final class DatabaseMigrationService {
     }
 
     private void createAndValidateSafetyBackup(Connection active, long[] sourceCounts) throws Exception {
-        Path backup = FileManager.getBackupDirectory().resolve("creditmanager_pre_v8_" + System.currentTimeMillis() + ".zip");
+        Path backup = FileManager.getBackupDirectory().resolve("creditmanager_pre_v8_" + System.currentTimeMillis()
+                + '-' + UUID.randomUUID() + ".zip");
         fileOps.createDirectories(backup.getParent());
         try (Statement statement = active.createStatement()) {
             statement.execute("BACKUP TO '" + backup.toAbsolutePath().normalize().toString().replace("'", "''") + "'");
@@ -244,9 +271,15 @@ final class DatabaseMigrationService {
 
     private Path safeRecordedPath(String raw) {
         if (raw == null || raw.isBlank()) return null;
-        Path path = Path.of(raw).toAbsolutePath().normalize();
+        Path path;
+        try {
+            path = Path.of(raw).toAbsolutePath().normalize();
+        } catch (RuntimeException exception) {
+            return null;
+        }
         Path recovery = FileManager.getRecoveryDirectory().toAbsolutePath().normalize();
-        return path.startsWith(recovery) ? path : null;
+        Path quarantine = FileManager.getQuarantineDirectory().toAbsolutePath().normalize();
+        return path.startsWith(recovery) || path.startsWith(quarantine) ? path : null;
     }
 
     private Path journalPath() {
@@ -256,7 +289,7 @@ final class DatabaseMigrationService {
     private void writeJournal(Map<String, String> values) throws IOException {
         Path journal = journalPath();
         fileOps.createDirectories(journal.getParent());
-        Path temporary = journal.resolveSibling(journal.getFileName() + ".tmp");
+        Path temporary = journal.resolveSibling(journal.getFileName() + "." + UUID.randomUUID() + ".tmp");
         fileOps.writeString(temporary, GSON.toJson(values), StandardCharsets.UTF_8);
         fileOps.moveReplacing(temporary, journal);
     }

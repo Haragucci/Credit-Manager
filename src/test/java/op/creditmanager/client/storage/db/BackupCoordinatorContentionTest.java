@@ -69,7 +69,8 @@ class BackupCoordinatorContentionTest {
 
         @Override
         void writeString(Path target, String value, Charset charset) throws IOException {
-            if (target.getFileName().toString().equals("manifest.json.tmp")) {
+            if (target.getFileName().toString().startsWith("manifest.json.")
+                    && target.getFileName().toString().endsWith(".tmp")) {
                 manifestWrites.incrementAndGet();
                 if (blocked.compareAndSet(false, true)) {
                     artifactPhase.countDown();

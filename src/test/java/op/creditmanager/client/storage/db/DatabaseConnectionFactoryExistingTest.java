@@ -70,4 +70,31 @@ class DatabaseConnectionFactoryExistingTest {
         assertFalse(Files.exists(temporary.resolve("database.mv.db")));
         assertFalse(Files.exists(temporary.resolve("database;escaped.mv.db")));
     }
+
+    @Test
+    void nonRegularDatabaseArtifactIsRejected() throws Exception {
+        Path base = temporary.resolve("directory-database");
+        Path storage = temporary.resolve("directory-database.mv.db");
+        Files.createDirectory(storage);
+
+        assertThrows(SQLException.class, () -> factory.createFresh(base));
+        assertThrows(SQLException.class, () -> factory.openExistingReadWrite(base));
+        assertTrue(Files.isDirectory(storage));
+    }
+
+    @Test
+    void danglingDatabaseSymlinkIsNeverFollowedForFreshCreation() throws Exception {
+        Path base = temporary.resolve("linked-database");
+        Path outside = temporary.resolveSibling(temporary.getFileName() + "-outside-database.mv.db");
+        Path storage = temporary.resolve("linked-database.mv.db");
+        try {
+            Files.createSymbolicLink(storage, outside);
+        } catch (UnsupportedOperationException | java.io.IOException | SecurityException exception) {
+            org.junit.jupiter.api.Assumptions.assumeTrue(false, "Symbolic links are not available: " + exception.getMessage());
+        }
+
+        assertThrows(SQLException.class, () -> factory.createFresh(base));
+        assertFalse(Files.exists(outside));
+        assertTrue(Files.isSymbolicLink(storage));
+    }
 }

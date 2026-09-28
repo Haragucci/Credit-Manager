@@ -41,7 +41,7 @@ dependencies {
 	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
 	// H2 is a pure-Java embedded database.  Loom packages it into the client jar,
 	// so CreditManager has no native or online database dependency at runtime.
-	implementation include("com.h2database:h2:2.3.230")
+	implementation include("com.h2database:h2:${h2_version}")
 
 	// Fabric API. This is technically optional, but you probably want it anyway.
 	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
@@ -105,6 +105,10 @@ tasks.register('verifyReadmeVersion') {
 		if (!file('README.md').getText('UTF-8').contains(expected)) {
 			throw new GradleException("README version does not match project version ${project.version}")
 		}
+		def documentedH2 = (file('README.md').getText('UTF-8') =~ /H2 `([0-9]+\.[0-9]+\.[0-9]+)`/).collect { it[1] }
+		if (documentedH2.isEmpty() || documentedH2.any { it != h2_version }) {
+			throw new GradleException("README H2 version does not match runtime version ${h2_version}")
+		}
 	}
 }
 
@@ -135,8 +139,8 @@ tasks.register('verifyReleaseJar') {
 			if (metadata.depends?.minecraft != '1.21.11' || metadata.depends?.java != '>=21' || metadata.depends?.fabricloader != '>=0.18.4' || metadata.depends?.get('fabric-api') == null) {
 				throw new GradleException('fabric.mod.json runtime dependencies are invalid')
 			}
-			def h2 = names.findAll { it ==~ /META-INF\/jars\/h2-2\.3\.230\.jar/ }
-			if (h2.size() != 1) throw new GradleException('Expected exactly one nested H2 2.3.230 runtime JAR')
+			def h2 = names.findAll { it == "META-INF/jars/h2-${h2_version}.jar" }
+			if (h2.size() != 1) throw new GradleException("Expected exactly one nested H2 ${h2_version} runtime JAR")
 			def h2Entry = zip.getEntry(h2.first())
 			def h2RuntimeClasses = [] as Set
 			def nestedH2 = new java.util.zip.ZipInputStream(zip.getInputStream(h2Entry))
@@ -173,11 +177,18 @@ tasks.register('verifyReleaseJar') {
 				'op/creditmanager/client/core/service/CreditMutationService.class',
 				'op/creditmanager/client/core/service/MutationCommitResult.class',
 				'op/creditmanager/client/gui/modern/recovery/RecoveryActionController.class',
+				'op/creditmanager/client/gui/modern/recovery/RecoveryActionPolicy.class',
+				'op/creditmanager/client/gui/modern/recovery/RecoveryTechnicalFinalizer.class',
 				'op/creditmanager/client/gui/modern/CreditStatusFilter.class',
+				'op/creditmanager/client/gui/modern/ModernStorageSettingsScreen.class',
 				'op/creditmanager/client/gui/modern/stats/StatisticsViewModel.class',
 				'op/creditmanager/client/money/MoneyAggregate.class',
 				'op/creditmanager/client/storage/ProcessStorageLease.class',
 				'op/creditmanager/client/storage/BackupMirrorPathResolver.class',
+				'op/creditmanager/client/storage/FileManager.class',
+				'op/creditmanager/client/storage/StorageConfig.class',
+				'op/creditmanager/client/storage/StorageConfigManager.class',
+				'op/creditmanager/client/storage/StoragePathValidator.class',
 				'op/creditmanager/client/storage/StorageRootResolver.class',
 				'op/creditmanager/client/storage/StorageRootResolver$StorageLocation.class',
 				'op/creditmanager/client/storage/db/BackupCheckpointService.class',

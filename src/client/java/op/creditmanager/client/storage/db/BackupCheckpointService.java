@@ -19,6 +19,7 @@ final class BackupCheckpointService {
     private final CheckpointOperation operation;
     private final ProtectionListener listener;
     private final LongSupplier clock;
+    private final LongSupplier monotonicClock;
     private ScheduledFuture<?> scheduled;
     private long requestedRevision;
     private long latestLocalBackupRevision = -1L;
@@ -26,6 +27,7 @@ final class BackupCheckpointService {
     private long latestLocalBackupAt;
     private long latestMirrorBackupAt;
     private long firstUnprotectedAt;
+    private long firstUnprotectedNanos = -1L;
     private int consecutiveFailures;
     private boolean mirrorEnabled;
     private boolean running;
@@ -38,9 +40,15 @@ final class BackupCheckpointService {
     }
 
     BackupCheckpointService(CheckpointOperation operation, ProtectionListener listener, LongSupplier clock) {
+        this(operation, listener, clock, System::nanoTime);
+    }
+
+    BackupCheckpointService(CheckpointOperation operation, ProtectionListener listener, LongSupplier clock,
+                            LongSupplier monotonicClock) {
         this.operation = Objects.requireNonNull(operation);
         this.listener = listener == null ? ignored -> { } : listener;
         this.clock = clock == null ? System::currentTimeMillis : clock;
+        this.monotonicClock = monotonicClock == null ? System::nanoTime : monotonicClock;
         ThreadFactory factory = runnable -> {
             Thread thread = new Thread(runnable, "creditmanager-backup-checkpoint");
             thread.setDaemon(true);
@@ -297,8 +305,13 @@ final class BackupCheckpointService {
     }
 
     private void updateUnprotectedStartLocked() {
-        if (effectiveRevisionLocked() >= requestedRevision) firstUnprotectedAt = 0L;
-        else if (firstUnprotectedAt == 0L) firstUnprotectedAt = clock.getAsLong();
+        if (effectiveRevisionLocked() >= requestedRevision) {
+            firstUnprotectedAt = 0L;
+            firstUnprotectedNanos = -1L;
+        } else if (firstUnprotectedNanos < 0L) {
+            firstUnprotectedAt = clock.getAsLong();
+            firstUnprotectedNanos = monotonicClock.getAsLong();
+        }
     }
 
     private ProtectionState transitionLocked() {
@@ -325,9 +338,9 @@ final class BackupCheckpointService {
         }
 
         long lag = Math.max(0L, requestedRevision - effectiveRevisionLocked());
-        long age = firstUnprotectedAt == 0L
+        long age = firstUnprotectedNanos < 0L
                 ? 0L
-                : Math.max(0L, clock.getAsLong() - firstUnprotectedAt);
+                : TimeUnit.NANOSECONDS.toMillis(Math.max(0L, monotonicClock.getAsLong() - firstUnprotectedNanos));
 
         return lag > MAX_UNPROTECTED_REVISIONS
                 || age > MAX_UNPROTECTED_MILLIS

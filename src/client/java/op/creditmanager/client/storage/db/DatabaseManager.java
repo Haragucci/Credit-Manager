@@ -5,10 +5,14 @@ import op.creditmanager.client.model.CreditEventEntry;
 import op.creditmanager.client.model.Payment;
 import op.creditmanager.client.model.TransactionEntry;
 import op.creditmanager.client.storage.FileManager;
+import op.creditmanager.client.storage.StorageConfig;
+import op.creditmanager.client.storage.StorageConfigManager;
+import net.fabricmc.loader.api.FabricLoader;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -27,12 +31,71 @@ public final class DatabaseManager {
     public static DatabaseManager getInstance() { return INSTANCE; }
     public DatabaseAvailability availability() { return coordinator.availability(); }
     public boolean requiresUserRecovery() { return coordinator.requiresUserRecovery(); }
+    public String recoveryMessage() { return coordinator.recoveryMessage(); }
     public void initialize() { coordinator.initialize(); ensureCheckpointService(); }
     public boolean createEmptyDatabaseAfterPhysicalRecovery() { boolean result = coordinator.createEmptyDatabaseAfterPhysicalRecovery(); if (result) ensureCheckpointService(); return result; }
     public boolean isHealthy() { return coordinator.isHealthy(); }
     public boolean isWriteLocked() { return coordinator.isWriteLocked(); }
     public boolean isSafeForWrites() { return coordinator.isSafeForWrites(); }
     public boolean recheckAndRepair() { boolean result = coordinator.recheckAndRepair(); if (result) ensureCheckpointService(); return result; }
+    public StorageChangeResult applyStorageConfiguration(StorageConfig config) {
+        return applyStorageConfiguration(config, StorageConfigManager.production(),
+                FabricLoader.getInstance().getGameDir(), null);
+    }
+    public synchronized StorageChangeResult applyStorageConfiguration(StorageConfig config,
+                                                                       StorageConfigManager configManager,
+                                                                       Path gameDirectory,
+                                                                       Map<String, String> properties) {
+        if (coordinator.availability() == DatabaseAvailability.STORAGE_CONFIGURATION_INVALID
+                || FileManager.storageAccessState() == FileManager.StorageAccessState.STORAGE_CONFIGURATION_INVALID) {
+            return new StorageChangeResult(false, false, false,
+                    FileManager.StorageAccessState.STORAGE_CONFIGURATION_INVALID, FileManager.getDataDirectory(),
+                    "Die ungültige Storage-Konfiguration muss zuerst über die sichere Config-Reparatur quarantänisiert werden.");
+        }
+        FileManager.PreparedStorage prepared = FileManager.prepareStorageConfiguration(
+                config, configManager, gameDirectory, properties);
+        if (!prepared.success()) {
+            String message = prepared.failureReason();
+            FileManager.StorageAccessState state = prepared.accessState();
+            prepared.close();
+            return new StorageChangeResult(false, false, false, state, FileManager.getDataDirectory(), message);
+        }
+        boolean pathChanged = !FileManager.isCurrentStoragePath(prepared.dataDirectory());
+        if (pathChanged && coordinator.isHealthy() && !flushBackupCheckpoint(Duration.ofSeconds(10))) {
+            prepared.close();
+            ensureCheckpointService();
+            return new StorageChangeResult(false, true, false, FileManager.storageAccessState(),
+                    FileManager.getDataDirectory(),
+                    "Der ausstehende Backup-Checkpoint konnte nicht sicher abgeschlossen werden. Der bisherige Datenpfad bleibt aktiv.");
+        }
+        StorageChangeResult result = coordinator.applyStorageConfiguration(prepared, configManager, pathChanged);
+        ensureCheckpointService();
+        return result;
+    }
+    public StorageConfigurationRepairResult repairStorageConfiguration() {
+        return repairStorageConfiguration(StorageConfigManager.production(),
+                FabricLoader.getInstance().getGameDir(), null);
+    }
+    public synchronized StorageConfigurationRepairResult repairStorageConfiguration(StorageConfigManager configManager,
+                                                                                      Path gameDirectory,
+                                                                                      Map<String, String> properties) {
+        StorageConfigManager.RepairResult repaired = configManager.repairInvalidConfiguration();
+        if (!repaired.success()) {
+            return new StorageConfigurationRepairResult(false, repaired.quarantinePath(),
+                    FileManager.getDataDirectory(), repaired.message());
+        }
+        boolean initialized = coordinator.recheckAndRepair(configManager, gameDirectory, properties);
+        ensureCheckpointService();
+        if (!initialized) {
+            String reason = coordinator.recoveryMessage();
+            if (reason == null || reason.isBlank()) reason = FileManager.storageFailureReason();
+            if (reason == null || reason.isBlank()) reason = "Storage und Datenbank konnten nach der Config-Reparatur nicht sicher initialisiert werden.";
+            return new StorageConfigurationRepairResult(false, repaired.quarantinePath(),
+                    FileManager.getDataDirectory(), repaired.message() + " " + reason);
+        }
+        return new StorageConfigurationRepairResult(true, repaired.quarantinePath(),
+                FileManager.getDataDirectory(), repaired.message());
+    }
     public long revision() { return coordinator.revision(); }
     public boolean hasDomainData() { return coordinator.hasDomainData(); }
     public boolean hasCompletedJsonMigration() { return coordinator.hasCompletedJsonMigration(); }
@@ -110,10 +173,8 @@ public final class DatabaseManager {
         boolean flushed = true;
         if (checkpointService != null) {
             flushed = checkpointService.flushAndShutdown(timeout);
-            if (flushed) {
-                checkpointService = null;
-                checkpointRoot = null;
-            }
+            checkpointService = null;
+            checkpointRoot = null;
         }
         return flushed;
     }
@@ -185,11 +246,18 @@ public final class DatabaseManager {
                                           BackupProtectionState protectionState) { }
     public record ManualBackupResult(boolean localSuccess, boolean mirrorSuccess, long revision,
                                      Path localArtifact, Path mirrorArtifact, String message) { }
+    public record StorageChangeResult(boolean success, boolean pathChanged, boolean migrated,
+                                      FileManager.StorageAccessState storageState, Path activePath,
+                                      String message) { }
+    public record StorageConfigurationRepairResult(boolean success, Path quarantinePath, Path activePath,
+                                                   String message) { }
     public enum DatabaseAvailability {
         UNKNOWN,
         HEALTHY,
         SECONDARY_INSTANCE,
+        STORAGE_CONFIGURATION_INVALID,
         STORAGE_LOCATION_UNRESOLVED,
+        STORAGE_IO_FAILED,
         MISSING_DATABASE,
         STORAGE_IDENTITY_MISMATCH,
         STORAGE_CONFLICT,

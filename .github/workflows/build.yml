@@ -8,10 +8,11 @@ on: [pull_request, push]
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         java: ['21']
+        os: [ubuntu-24.04, windows-2022, macos-15]
     steps:
       - name: checkout repository
         uses: actions/checkout@v6
@@ -23,11 +24,16 @@ jobs:
           java-version: ${{ matrix.java }}
           distribution: 'microsoft'
       - name: make gradle wrapper executable
+        if: runner.os != 'Windows'
         run: chmod +x ./gradlew
-      - name: build
-        run: ./gradlew build
+      - name: build on Unix
+        if: runner.os != 'Windows'
+        run: ./gradlew clean test build verifyAmountParser verifyReleaseJar verifyNoDevCommandsInRelease verifyReadmeVersion
+      - name: build on Windows
+        if: runner.os == 'Windows'
+        run: .\gradlew.bat clean test build verifyAmountParser verifyReleaseJar verifyNoDevCommandsInRelease verifyReadmeVersion
       - name: capture build artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: Artifacts-java-${{ matrix.java }}
+          name: Artifacts-${{ matrix.os }}-java-${{ matrix.java }}
           path: build/libs/

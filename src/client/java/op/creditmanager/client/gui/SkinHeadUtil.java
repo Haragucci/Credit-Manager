@@ -15,16 +15,14 @@ import net.minecraft.item.ItemStack;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.InputStreamReader;
-import java.io.Reader;
-import java.io.Writer;
+import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.StandardCopyOption;
+import op.creditmanager.client.storage.DurableFileOps;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -54,6 +52,8 @@ public final class SkinHeadUtil {
     private static final long GLOBAL_RATE_LIMIT_COOLDOWN_MS = 15L * 60L * 1000L;
     private static final long REQUEST_PAUSE_MS = 7000L;
     private static final int MAX_CACHED_SKINS = 256;
+    private static final int MAX_HTTP_BYTES = 128 * 1024;
+    private static final int MAX_CACHE_BYTES = 4 * 1024 * 1024;
     private static final long CACHE_SAVE_DEBOUNCE_MS = 750L;
 
     private static final Pattern VALID_MINECRAFT_NAME =
@@ -385,11 +385,9 @@ public final class SkinHeadUtil {
                 throw new RuntimeException("HTTP " + code);
             }
 
-            try (InputStreamReader reader = new InputStreamReader(
-                    connection.getInputStream(),
-                    StandardCharsets.UTF_8
-            )) {
-                JsonElement element = JsonParser.parseReader(reader);
+            try (var input = connection.getInputStream()) {
+                byte[] bytes = new BoundedResponseReader().read(input, MAX_HTTP_BYTES);
+                JsonElement element = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8));
 
                 if (!element.isJsonObject()) {
                     return null;
@@ -414,9 +412,12 @@ public final class SkinHeadUtil {
     private static void loadCache() {
         boolean shouldPersistCanonicalCache = false;
         try {
-            if (Files.exists(CACHE_FILE)) {
-                try (Reader reader = Files.newBufferedReader(CACHE_FILE, StandardCharsets.UTF_8)) {
-                    JsonElement parsed = JsonParser.parseReader(reader);
+            if (Files.exists(CACHE_FILE, LinkOption.NOFOLLOW_LINKS)) {
+                if (!Files.isRegularFile(CACHE_FILE, LinkOption.NOFOLLOW_LINKS)
+                        || Files.size(CACHE_FILE) > MAX_CACHE_BYTES) throw new IOException("Unsafe skin cache file");
+                try (var input = Files.newInputStream(CACHE_FILE, LinkOption.NOFOLLOW_LINKS)) {
+                    byte[] bytes = new BoundedResponseReader().read(input, MAX_CACHE_BYTES);
+                    JsonElement parsed = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8));
                     if (parsed.isJsonObject()) {
                         JsonObject root = parsed.getAsJsonObject();
                         boolean allEntriesValid = true;
@@ -459,7 +460,6 @@ public final class SkinHeadUtil {
 
     private static boolean saveCacheSnapshot() {
         if (!cacheRewriteAllowed) return false;
-        Path temporary = CACHE_FILE.resolveSibling(CACHE_FILE.getFileName() + ".tmp");
         try {
             Files.createDirectories(CACHE_FILE.getParent());
             JsonObject root = new JsonObject();
@@ -470,24 +470,11 @@ public final class SkinHeadUtil {
             for (Map.Entry<String, JsonElement> entry : PRESERVED_INVALID_CACHE_ENTRIES.entrySet()) {
                 root.add(entry.getKey(), entry.getValue().deepCopy());
             }
-            try (Writer writer = Files.newBufferedWriter(temporary, StandardCharsets.UTF_8)) {
-                GSON.toJson(root, writer);
-            }
-            try {
-                Files.move(temporary, CACHE_FILE, StandardCopyOption.REPLACE_EXISTING,
-                        StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException ignored) {
-                Files.move(temporary, CACHE_FILE, StandardCopyOption.REPLACE_EXISTING);
-            }
+            new DurableFileOps().publish(CACHE_FILE, GSON.toJson(root).getBytes(StandardCharsets.UTF_8));
             return true;
         } catch (Exception e) {
             LOGGER.warn("[CreditManager] Skin-Cache konnte nicht gespeichert werden: {}", e.getMessage());
             return false;
-        } finally {
-            try {
-                Files.deleteIfExists(temporary);
-            } catch (Exception ignored) {
-            }
         }
     }
 

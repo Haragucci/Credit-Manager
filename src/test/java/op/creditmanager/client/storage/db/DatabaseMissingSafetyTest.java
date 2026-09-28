@@ -114,4 +114,32 @@ class DatabaseMissingSafetyTest {
             }
         }
     }
+
+    @Test
+    void invalidIdentitySidecarBlocksExplicitFreshWithoutDiscardingEvidence() throws Exception {
+        try (StorageTestScope scope = new StorageTestScope()) {
+            scope.configureExternal(temporary);
+            DatabaseCoordinator first = new DatabaseCoordinator();
+            first.initialize();
+            assertTrue(first.commitCreditMutation(new DatabaseManager.CreditMutation(
+                    new CreditEntry(UUID.randomUUID(), "preserved", "alice", "bob", 10_000L, null, null),
+                    List.of(), List.of(), List.of())));
+            Path active = FileManager.getDatabaseStorageFile();
+            byte[] contents = Files.readAllBytes(active);
+            Files.write(active, Arrays.copyOf(contents, Math.min(contents.length, 16)));
+            DatabaseCoordinator damaged = new DatabaseCoordinator();
+            damaged.initialize();
+            assertEquals(DatabaseManager.DatabaseAvailability.NEEDS_USER_RECOVERY, damaged.availability());
+            Path sidecar = FileManager.getStorageIdentityFile();
+            Files.writeString(sidecar, "{invalid");
+
+            assertFalse(damaged.createEmptyDatabaseAfterPhysicalRecovery());
+
+            assertEquals("{invalid", Files.readString(sidecar));
+            assertFalse(Files.exists(active));
+            try (var quarantine = Files.list(FileManager.getQuarantineDirectory())) {
+                assertTrue(quarantine.anyMatch(path -> path.getFileName().toString().endsWith(".mv.db")));
+            }
+        }
+    }
 }

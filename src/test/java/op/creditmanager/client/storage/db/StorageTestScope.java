@@ -4,6 +4,7 @@ import op.creditmanager.client.storage.FileManager;
 import op.creditmanager.client.storage.DataHealth;
 import op.creditmanager.client.storage.StorageRootResolver;
 import op.creditmanager.client.storage.ProcessStorageLease;
+import op.creditmanager.client.storage.StorageConfig;
 
 import java.lang.reflect.Field;
 import java.nio.file.Files;
@@ -14,7 +15,8 @@ import java.util.Map;
 
 public final class StorageTestScope implements AutoCloseable {
     private static final List<String> FIELDS = List.of("dataDirectory", "initializedDirectory", "storageLocation",
-            "backupMirrorDirectory", "storageLease", "storageAccessState", "dataDirectoryCreated");
+            "backupMirrorDirectory", "storageLease", "storageAccessState", "dataDirectoryCreated",
+            "storageConfig", "autoStorageLocation", "storageFailureReason", "backupMirrorStatus");
     private final Map<Field, Object> previous = new LinkedHashMap<>();
 
     public StorageTestScope() throws Exception {
@@ -63,10 +65,15 @@ public final class StorageTestScope implements AutoCloseable {
         set("dataDirectory", root.toAbsolutePath().normalize());
         set("initializedDirectory", root.toAbsolutePath().normalize());
         set("storageLocation", location);
+        set("autoStorageLocation", location);
         set("backupMirrorDirectory", mirror == null ? null : mirror.toAbsolutePath().normalize());
+        set("storageConfig", StorageConfig.custom(root.toAbsolutePath().normalize().toString()));
         set("storageLease", null);
         set("storageAccessState", state);
         set("dataDirectoryCreated", false);
+        set("storageFailureReason", state == FileManager.StorageAccessState.PRIMARY
+                || state == FileManager.StorageAccessState.EXTERNALLY_MANAGED ? "" : state.name());
+        set("backupMirrorStatus", mirror == null ? "Backup-Mirror deaktiviert." : "Backup-Mirror aktiv: " + mirror);
         DataHealth.clearReasons();
     }
 

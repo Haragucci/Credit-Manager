@@ -3,6 +3,7 @@ package op.creditmanager.client.storage;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -10,10 +11,12 @@ import java.util.HexFormat;
 import java.util.List;
 
 public final class BackupMirrorPathResolver {
+    private final PathIdentityService identities = new PathIdentityService();
+
     public Resolution resolve(Path primaryRoot, StorageRootResolver.StorageLocation location) {
-        String appData = System.getenv("APPDATA");
-        String userHome = System.getProperty("user.home", "");
-        return resolve(primaryRoot, location, appData, userHome, null);
+        Path base = new PlatformDirectories().mirrorBase(System.getProperty("os.name"), System.getenv(),
+                System.getProperty("user.home", ""));
+        return resolve(primaryRoot, location, null, null, base);
     }
 
     public Resolution resolve(Path primaryRoot, StorageRootResolver.StorageLocation location,
@@ -47,28 +50,29 @@ public final class BackupMirrorPathResolver {
             if (legacy.getParent() != null) forbidden.add(legacy.getParent());
         }
         try {
-            Path physicalCandidate = physicalPath(candidate);
+            Path physicalCandidate = identities.physicalPath(candidate);
             for (Path path : forbidden) {
-                Path physicalForbidden = physicalPath(path);
-                if (physicalCandidate.equals(physicalForbidden) || physicalCandidate.startsWith(physicalForbidden)
-                        || physicalForbidden.startsWith(physicalCandidate)) {
+                if (identities.overlaps(physicalCandidate, path)) {
                     return Resolution.disabled("mirror path overlaps primary, instance, or overlay storage");
                 }
             }
-            return new Resolution(physicalCandidate, true, "");
+            var primaryStore = fileStoreFor(normalizedPrimary);
+            var mirrorStore = fileStoreFor(physicalCandidate);
+            boolean separate = !primaryStore.name().equals(mirrorStore.name())
+                    || !primaryStore.type().equals(mirrorStore.type());
+            VolumeStatus status = separate ? VolumeStatus.INDEPENDENT_VOLUME : VolumeStatus.SAME_OR_UNKNOWN_VOLUME;
+            return new Resolution(physicalCandidate, true,
+                    separate ? "Mirror auf getrenntem Volume." : "Mirror auf gleichem oder nicht sicher unterscheidbarem Volume.", status);
         } catch (IOException exception) {
             return Resolution.disabled("mirror path could not be canonicalized safely");
         }
     }
 
-    private Path physicalPath(Path path) throws IOException {
-        Path absolute = path.toAbsolutePath().normalize();
-        Path existing = absolute;
-        while (existing != null && !Files.exists(existing)) existing = existing.getParent();
+    private java.nio.file.FileStore fileStoreFor(Path path) throws IOException {
+        Path existing = path.toAbsolutePath().normalize();
+        while (existing != null && !Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) existing = existing.getParent();
         if (existing == null) throw new IOException("path has no existing ancestor");
-        Path real = existing.toRealPath();
-        Path relative = existing.relativize(absolute);
-        return real.resolve(relative).normalize();
+        return Files.getFileStore(existing.toRealPath());
     }
 
     private String hash(String value) {
@@ -80,9 +84,11 @@ public final class BackupMirrorPathResolver {
         }
     }
 
-    public record Resolution(Path root, boolean enabled, String reason) {
+    public enum VolumeStatus { INDEPENDENT_VOLUME, SAME_OR_UNKNOWN_VOLUME, UNAVAILABLE }
+
+    public record Resolution(Path root, boolean enabled, String reason, VolumeStatus volumeStatus) {
         private static Resolution disabled(String reason) {
-            return new Resolution(null, false, reason);
+            return new Resolution(null, false, reason, VolumeStatus.UNAVAILABLE);
         }
     }
 }

@@ -3,34 +3,45 @@ package op.creditmanager.client.gui.modern;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.Click;
 import net.minecraft.client.gui.DrawContext;
-import net.minecraft.text.Text;
 import op.creditmanager.client.CreditManagerClient;
 import op.creditmanager.client.core.CreditManager;
 import op.creditmanager.client.core.CreditRepository;
 import op.creditmanager.client.gui.modern.query.ModernQueryExecutor;
 import op.creditmanager.client.gui.modern.recovery.RecoveryActionController;
 import op.creditmanager.client.gui.modern.recovery.RecoveryActionExecutor;
+import op.creditmanager.client.gui.modern.recovery.RecoveryActionPolicy;
+import op.creditmanager.client.gui.modern.recovery.RecoveryTechnicalFinalizer;
 import op.creditmanager.client.gui.modern.widget.ModernScrollArea;
 import op.creditmanager.client.storage.DataHealth;
 import op.creditmanager.client.storage.FileManager;
+import op.creditmanager.client.storage.StorageConfig;
+import op.creditmanager.client.storage.StorageRootResolver;
 import op.creditmanager.client.storage.db.DatabaseManager;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 
 public final class ModernRecoveryScreen extends ModernBaseScreen {
     private final ModernScrollArea scroll = new ModernScrollArea();
-    private List<ModernLayout.Bounds> recoveryButtons = List.of();
-    private int viewportY, viewportHeight;
+    private final RecoveryActionController actionController = new RecoveryActionController();
+    private final RecoveryActionPolicy actionPolicy = new RecoveryActionPolicy();
+    private final RecoveryTechnicalFinalizer technicalFinalizer = RecoveryTechnicalFinalizer.production();
+    private Map<RecoveryActionPolicy.Action, ModernLayout.Bounds> recoveryButtons = Map.of();
+    private int viewportY;
+    private int viewportHeight;
     private boolean confirmEmptyDatabase;
     private RecoveryViewState viewState = RecoveryViewState.loading();
     private CompletableFuture<RecoverySnapshot> pendingLoad;
     private long loadSequence;
     private boolean disposed;
     private volatile DatabaseManager.ManualBackupResult lastManualBackupResult;
-    private final RecoveryActionController actionController = new RecoveryActionController();
+    private volatile DatabaseManager.StorageChangeResult lastStorageChangeResult;
+    private volatile DatabaseManager.StorageConfigurationRepairResult lastStorageConfigurationRepairResult;
 
     public ModernRecoveryScreen(CreditManager manager) {
         super(manager, null, "Datenwiederherstellung", "settings");
@@ -52,56 +63,48 @@ public final class ModernRecoveryScreen extends ModernBaseScreen {
     @Override
     public void render(DrawContext context, int mouseX, int mouseY, float delta) {
         renderShell(context, mouseX, mouseY);
-        viewportY = contentY + 6;
-        boolean canCreateEmpty = DatabaseManager.getInstance().requiresUserRecovery();
-        int buttonCount = canCreateEmpty ? 6 : 5;
-        int buttonHeight = ModernLayout.stack(contentWidth, buttonCount, 74, 8) ? buttonCount * 23 + (buttonCount - 1) * 8 : 23;
+        DatabaseManager.DatabaseAvailability availability = DatabaseManager.getInstance().availability();
+        RecoveryActionPolicy.Decision decision = actionPolicy.evaluate(availability, actionController.isRunning());
+        int count = decision.visibleActions().size();
+        int minimumButtonWidth = decision.isVisible(RecoveryActionPolicy.Action.REPAIR_STORAGE_CONFIG) ? 190 : 76;
+        int buttonHeight = count == 0 ? 0 : ModernLayout.stack(contentWidth, count, minimumButtonWidth, 8)
+                ? count * 23 + (count - 1) * 8 : 23;
         int buttonY = contentY + contentHeight - buttonHeight;
-        recoveryButtons = ModernLayout.buttonRow(contentX, buttonY, contentWidth, buttonCount, 74, 23, 8);
-        viewportHeight = Math.max(34, buttonY - viewportY - 8);
+        List<ModernLayout.Bounds> bounds = ModernLayout.buttonRow(contentX, buttonY, contentWidth, count,
+                minimumButtonWidth, 23, 8);
+        Map<RecoveryActionPolicy.Action, ModernLayout.Bounds> mapped = new LinkedHashMap<>();
+        for (int index = 0; index < count; index++) mapped.put(decision.visibleActions().get(index), bounds.get(index));
+        recoveryButtons = Map.copyOf(mapped);
+
+        viewportY = contentY + 6;
+        viewportHeight = Math.max(34, buttonY - viewportY - (count == 0 ? 0 : 8));
         List<String> lines = new ArrayList<>(viewState.lines());
         if (actionController.isRunning()) lines.addFirst("Aktion läuft: " + actionLabel(actionController.state().action()));
         int lineHeight = textRenderer.fontHeight + 5;
-        int contentHeight = 44 + lines.size() * lineHeight + 10;
-        scroll.setBounds(contentX, viewportY, contentWidth, viewportHeight, contentHeight);
+        int cardContentHeight = 44 + lines.size() * lineHeight + 10;
+        scroll.setBounds(contentX, viewportY, contentWidth, viewportHeight, cardContentHeight);
         scroll.tick(mouseX, mouseY);
         int y = viewportY - scroll.offset();
         context.enableScissor(contentX, viewportY, contentX + contentWidth, viewportY + viewportHeight);
-        ModernUi.card(context, contentX, y, contentWidth - (scroll.isScrollable() ? 8 : 0), contentHeight, false);
-        DatabaseManager.DatabaseAvailability availability = DatabaseManager.getInstance().availability();
-        ModernUi.drawGuiText(context, textRenderer, stateTitle(availability), contentX + 12, y + 12, ModernUi.theme().danger);
-        ModernUi.drawTruncated(context, textRenderer, stateDescription(availability),
+        ModernUi.card(context, contentX, y, contentWidth - (scroll.isScrollable() ? 8 : 0), cardContentHeight, false);
+        ModernUi.drawGuiText(context, textRenderer, actionPolicy.title(availability), contentX + 12, y + 12, ModernUi.theme().danger);
+        ModernUi.drawTruncated(context, textRenderer, actionPolicy.description(availability),
                 contentX + 12, y + 28, Math.max(40, contentWidth - 28), ModernUi.theme().warning);
         int lineY = y + 50;
         for (String line : lines) {
-            ModernUi.drawTruncated(context, textRenderer, line, contentX + 12, lineY, Math.max(40, contentWidth - 28), ModernUi.theme().muted);
+            ModernUi.drawTruncated(context, textRenderer, line, contentX + 12, lineY,
+                    Math.max(40, contentWidth - 28), ModernUi.theme().muted);
             lineY += lineHeight;
         }
         context.disableScissor();
         scroll.renderScrollbar(context, mouseX, mouseY);
 
-        ModernLayout.Bounds repair = recoveryButtons.getFirst();
-        ModernLayout.Bounds retry = recoveryButtons.get(1);
-        ModernLayout.Bounds healthyBackup = recoveryButtons.get(2);
-        ModernLayout.Bounds backup = recoveryButtons.get(3);
-        ModernLayout.Bounds restore = recoveryButtons.get(4);
-        boolean actionsEnabled = !actionController.isRunning();
-        boolean storageAccess = FileManager.databaseAccessAllowed();
-        ModernUi.button(context, textRenderer, repair.x(), repair.y(), repair.width(), repair.height(), "Schema reparieren", ModernUi.theme().buttonPrimary,
-                actionsEnabled && storageAccess && ModernUi.contains(mouseX, mouseY, repair.x(), repair.y(), repair.width(), repair.height()));
-        ModernUi.button(context, textRenderer, retry.x(), retry.y(), retry.width(), retry.height(),
-                availability == DatabaseManager.DatabaseAvailability.SECONDARY_INSTANCE ? "Primärzugriff erneut versuchen" : "Neu prüfen", ModernUi.theme().buttonNeutral,
-                actionsEnabled && ModernUi.contains(mouseX, mouseY, retry.x(), retry.y(), retry.width(), retry.height()));
-        ModernUi.button(context, textRenderer, healthyBackup.x(), healthyBackup.y(), healthyBackup.width(), healthyBackup.height(), "Gesundes Backup jetzt", ModernUi.theme().buttonPrimary,
-                actionsEnabled && storageAccess && ModernUi.contains(mouseX, mouseY, healthyBackup.x(), healthyBackup.y(), healthyBackup.width(), healthyBackup.height()));
-        ModernUi.button(context, textRenderer, backup.x(), backup.y(), backup.width(), backup.height(), "Snapshot sichern", ModernUi.theme().buttonNeutral,
-                actionsEnabled && storageAccess && ModernUi.contains(mouseX, mouseY, backup.x(), backup.y(), backup.width(), backup.height()));
-        ModernUi.button(context, textRenderer, restore.x(), restore.y(), restore.width(), restore.height(), "Backup laden", ModernUi.theme().buttonNeutral,
-                actionsEnabled && storageAccess && ModernUi.contains(mouseX, mouseY, restore.x(), restore.y(), restore.width(), restore.height()));
-        if (canCreateEmpty) {
-            ModernLayout.Bounds empty = recoveryButtons.get(5);
-            ModernUi.button(context, textRenderer, empty.x(), empty.y(), empty.width(), empty.height(), confirmEmptyDatabase ? "Erneut bestätigen" : "Neue leere DB", ModernUi.theme().buttonDanger,
-                    actionsEnabled && ModernUi.contains(mouseX, mouseY, empty.x(), empty.y(), empty.width(), empty.height()));
+        for (RecoveryActionPolicy.Action action : decision.visibleActions()) {
+            ModernLayout.Bounds button = recoveryButtons.get(action);
+            boolean enabled = decision.isEnabled(action);
+            ModernUi.button(context, textRenderer, button.x(), button.y(), button.width(), button.height(),
+                    actionLabel(action), actionColor(action), enabled && ModernUi.contains(mouseX, mouseY,
+                            button.x(), button.y(), button.width(), button.height()));
         }
         super.render(context, mouseX, mouseY, delta);
     }
@@ -109,57 +112,56 @@ public final class ModernRecoveryScreen extends ModernBaseScreen {
     private RecoverySnapshot loadSnapshot() {
         List<String> lines = new ArrayList<>();
         DatabaseManager database = DatabaseManager.getInstance();
+        FileManager.StorageDiagnostics diagnostics = FileManager.storageDiagnostics();
         lines.add("Status: " + database.availability());
-        lines.add("Datenpfad: " + FileManager.getDataDirectory());
-        lines.add("Datenbank: " + FileManager.getDatabaseStorageFile());
-        List<DatabaseManager.AvailableBackup> available = database.listAvailableBackups();
-        long restorable = available.stream().filter(value -> value.entry().automaticRestoreEligible()).count();
-        long snapshots = available.stream().filter(value -> value.entry().artifactType() == DatabaseManager.BackupArtifactType.RECOVERY_SNAPSHOT).count();
-        long local = available.stream().filter(value -> value.source() == DatabaseManager.BackupSource.LOCAL
-                || value.source() == DatabaseManager.BackupSource.LOCAL_AND_MIRROR).count();
-        long mirror = available.stream().filter(value -> value.source() == DatabaseManager.BackupSource.MIRROR
-                || value.source() == DatabaseManager.BackupSource.LOCAL_AND_MIRROR).count();
-        lines.add("Wiederherstellbare Backups: " + restorable);
-        lines.add("Recovery-Snapshots: " + snapshots);
-        lines.add("Backup-Quellen: lokal " + local + ", Mirror " + mirror);
+        lines.add("Storage-Modus: " + diagnostics.mode());
+        lines.add("Aktiver Datenpfad: " + path(diagnostics.activePath()));
+        lines.add("Auto-Kandidat: " + path(diagnostics.autoDetectedPath()));
+        lines.add("Custom-Pfad: " + (diagnostics.customPath().isBlank() ? "nicht gesetzt" : diagnostics.customPath()));
+        lines.add("Resolution Source: " + value(diagnostics.source()));
+        lines.add("Storage Access State: " + diagnostics.accessState());
+        lines.add("LabyMod-Signale: " + (diagnostics.labymodSignals().isEmpty()
+                ? "keine" : String.join(", ", diagnostics.labymodSignals())));
+        for (StorageRootResolver.StorageSignalEvidence evidence : diagnostics.evidence()) {
+            if (evidence.status() != StorageRootResolver.EvidenceStatus.SELECTED) {
+                lines.add("Signal " + evidence.name() + ": " + evidence.status() + " – " + evidence.reason());
+            }
+        }
+        lines.add("Lease: " + (diagnostics.leaseHeld() ? "gehalten" : "nicht gehalten"));
+        lines.add("Backup-Mirror: " + (diagnostics.backupMirrorPath() == null
+                ? diagnostics.backupMirrorStatus() : diagnostics.backupMirrorPath()));
+        if (diagnostics.activePath() != null) {
+            lines.add("Datenbank: " + diagnostics.activePath().resolve("creditmanager.mv.db"));
+        }
+        String recoveryMessage = database.recoveryMessage();
+        if (!recoveryMessage.isBlank()) lines.add("• " + recoveryMessage);
+
+        if (FileManager.databaseAccessAllowed()) {
+            List<DatabaseManager.AvailableBackup> available = database.listAvailableBackups();
+            long restorable = available.stream().filter(value -> value.entry().automaticRestoreEligible()).count();
+            long snapshots = available.stream().filter(value -> value.entry().artifactType()
+                    == DatabaseManager.BackupArtifactType.RECOVERY_SNAPSHOT).count();
+            long local = available.stream().filter(value -> value.source() == DatabaseManager.BackupSource.LOCAL
+                    || value.source() == DatabaseManager.BackupSource.LOCAL_AND_MIRROR).count();
+            long mirror = available.stream().filter(value -> value.source() == DatabaseManager.BackupSource.MIRROR
+                    || value.source() == DatabaseManager.BackupSource.LOCAL_AND_MIRROR).count();
+            lines.add("Wiederherstellbare Backups: " + restorable);
+            lines.add("Recovery-Snapshots: " + snapshots);
+            lines.add("Backup-Quellen: lokal " + local + ", Mirror " + mirror);
+            DatabaseManager.BackupProtectionMetrics metrics = database.backupProtectionMetrics();
+            lines.add("DB-Revision: " + metrics.currentRevision());
+            lines.add("Lokales Backup: Rev. " + metrics.latestLocalBackupRevision() + ", Alter " + backupAge(metrics.latestLocalBackupAt()));
+            lines.add("Mirror-Backup: Rev. " + metrics.latestMirrorBackupRevision() + ", Alter " + backupAge(metrics.latestMirrorBackupAt()));
+            lines.add("Backup-Schutz: " + metrics.protectionState());
+            lines.add("Backup-Lag: " + metrics.backupLagRevisions() + " Revision(en)");
+            lines.add("Checkpoint ausstehend: " + (metrics.checkpointPending() ? "ja" : "nein")
+                    + ", Fehlerfolge: " + metrics.consecutiveBackupFailures());
+        } else {
+            lines.add("Backups: nicht lesbar, solange kein sicherer Primärzugriff besteht");
+        }
         for (String reason : DataHealth.reasons()) lines.add("• " + reason);
         for (CreditRepository.RecoveryRecord record : manager.getRecoveryRecords()) lines.add("• " + record.message());
-        DatabaseManager.BackupProtectionMetrics metrics = database.backupProtectionMetrics();
-        lines.add("DB-Revision: " + metrics.currentRevision());
-        lines.add("Lokales Backup: Rev. " + metrics.latestLocalBackupRevision() + ", Alter " + backupAge(metrics.latestLocalBackupAt()));
-        lines.add("Mirror-Backup: Rev. " + metrics.latestMirrorBackupRevision() + ", Alter " + backupAge(metrics.latestMirrorBackupAt()));
-        lines.add("Backup-Schutz: " + metrics.protectionState());
-        lines.add("Backup-Lag: " + metrics.backupLagRevisions() + " Revision(en)");
-        lines.add("Checkpoint ausstehend: " + (metrics.checkpointPending() ? "ja" : "nein")
-                + ", Fehlerfolge: " + metrics.consecutiveBackupFailures());
-        if (lines.size() == 6) lines.add("• Die Datenbank konnte noch nicht als schreibsicher bestätigt werden.");
         return new RecoverySnapshot(List.copyOf(lines));
-    }
-
-    private String stateTitle(DatabaseManager.DatabaseAvailability availability) {
-        return switch (availability) {
-            case SECONDARY_INSTANCE -> "Andere Minecraft-Instanz ist Primärinstanz";
-            case STORAGE_LOCATION_UNRESOLVED -> "Persistenter Datenpfad nicht sicher bestimmbar";
-            case MISSING_DATABASE -> "Aktive Datenbank fehlt";
-            case STORAGE_IDENTITY_MISMATCH -> "Storage-Identität stimmt nicht überein";
-            case STORAGE_CONFLICT -> "Mehrere unterschiedliche Datenstände gefunden";
-            case BACKUP_PROTECTION_DEGRADED -> "Backup-Schutz ist degradiert";
-            case BACKUP_PROTECTION_CRITICAL -> "Backup-Schutz ist kritisch";
-            default -> "Datenprüfung erforderlich";
-        };
-    }
-
-    private String stateDescription(DatabaseManager.DatabaseAvailability availability) {
-        return switch (availability) {
-            case SECONDARY_INSTANCE -> "CreditManager läuft bereits in einer anderen Minecraft-Instanz. Diese Instanz öffnet die Datenbank nicht.";
-            case STORAGE_LOCATION_UNRESOLVED -> "Zum Schutz deiner Daten wurde weder ein Overlay-Pfad beschrieben noch eine Datenbank geöffnet.";
-            case MISSING_DATABASE -> "Es wurde keine neue leere Datenbank erzeugt. Prüfe die vorhandenen Backups und Recovery-Artefakte.";
-            case STORAGE_IDENTITY_MISMATCH -> "Eine andere Datenbasis wurde erkannt und deshalb nicht akzeptiert oder überschrieben.";
-            case STORAGE_CONFLICT -> "Legacy- und Canonical-Storage bleiben unverändert, bis der Konflikt eindeutig geklärt ist.";
-            case BACKUP_PROTECTION_DEGRADED -> "DB-Commits bleiben gültig, aber automatische Checkpoints sind wiederholt fehlgeschlagen.";
-            case BACKUP_PROTECTION_CRITICAL -> "Letzte Commits sind gespeichert; neue Änderungen bleiben bis zu einem aktuellen validierten Backup gesperrt.";
-            default -> "Keine Daten wurden gelöscht. Änderungen bleiben gesperrt, bis die Prüfung abgeschlossen ist.";
-        };
     }
 
     private void refreshViewState() {
@@ -180,69 +182,72 @@ public final class ModernRecoveryScreen extends ModernBaseScreen {
     public boolean mouseClicked(Click click, boolean doubled) {
         if (click.button() != 0) return super.mouseClicked(click, doubled);
         if (scroll.mouseClicked(click.x(), click.y(), click.button())) return true;
-        if (actionController.isRunning()) return true;
-        if (containsButton(0, click)) {
-            if (!FileManager.databaseAccessAllowed()) return true;
-            startRecoveryAction(RecoveryActionController.Action.REPAIR, manager::recheckAndRepairDatabase);
-            return true;
-        }
-        if (containsButton(1, click)) {
-            startRecoveryAction(RecoveryActionController.Action.RECHECK, manager::recheckAndRepairDatabase);
-            return true;
-        }
-        if (containsButton(2, click)) {
-            if (!FileManager.databaseAccessAllowed()) return true;
-            startRecoveryAction(RecoveryActionController.Action.HEALTHY_BACKUP, () -> {
-                lastManualBackupResult = manager.createHealthyBackupNow();
-                return lastManualBackupResult.localSuccess();
-            });
-            return true;
-        }
-        if (containsButton(3, click)) {
-            if (!FileManager.databaseAccessAllowed()) return true;
-            startRecoveryAction(RecoveryActionController.Action.SNAPSHOT, manager::createSafetyBackup);
-            return true;
-        }
-        if (containsButton(4, click)) {
-            if (!FileManager.databaseAccessAllowed()) return true;
-            startRecoveryAction(RecoveryActionController.Action.RESTORE, manager::restoreLatestSafetyBackup);
-            return true;
-        }
-        if (containsButton(5, click)) {
-            if (!confirmEmptyDatabase) {
-                confirmEmptyDatabase = true;
-                toastWarning("Die beschädigte Datei bleibt in Quarantäne. Zum Erstellen erneut klicken.");
-                return true;
-            }
-            startRecoveryAction(RecoveryActionController.Action.CREATE_EMPTY, manager::createEmptyDatabaseAfterPhysicalRecovery);
+        DatabaseManager.DatabaseAvailability availability = DatabaseManager.getInstance().availability();
+        RecoveryActionPolicy.Decision decision = actionPolicy.evaluate(availability, actionController.isRunning());
+        for (RecoveryActionPolicy.Action action : decision.visibleActions()) {
+            ModernLayout.Bounds button = recoveryButtons.get(action);
+            if (button == null || !ModernUi.contains(click.x(), click.y(), button.x(), button.y(), button.width(), button.height())) continue;
+            if (decision.isEnabled(action)) execute(action);
             return true;
         }
         return super.mouseClicked(click, doubled);
     }
 
-    private boolean containsButton(int index, Click click) {
-        if (index < 0 || index >= recoveryButtons.size()) return false;
-        ModernLayout.Bounds bounds = recoveryButtons.get(index);
-        return ModernUi.contains(click.x(), click.y(), bounds.x(), bounds.y(), bounds.width(), bounds.height());
+    private void execute(RecoveryActionPolicy.Action action) {
+        switch (action) {
+            case REPAIR_STORAGE_CONFIG -> {
+                lastStorageConfigurationRepairResult = null;
+                startRecoveryAction(RecoveryActionController.Action.REPAIR_STORAGE_CONFIG, () -> {
+                    lastStorageConfigurationRepairResult = DatabaseManager.getInstance().repairStorageConfiguration();
+                    return lastStorageConfigurationRepairResult.success();
+                });
+            }
+            case CHANGE_PATH -> MinecraftClient.getInstance().setScreen(new ModernStorageSettingsScreen(manager, this));
+            case COPY_DIAGNOSTICS -> {
+                MinecraftClient.getInstance().keyboard.setClipboard(FileManager.storageDiagnostics().sanitizedText());
+                toastSuccess("Storage-Diagnose wurde kopiert.");
+            }
+            case AUTO_DETECT -> {
+                lastStorageChangeResult = null;
+                startRecoveryAction(RecoveryActionController.Action.AUTO_DETECT, () -> {
+                    lastStorageChangeResult = DatabaseManager.getInstance().applyStorageConfiguration(StorageConfig.auto());
+                    return lastStorageChangeResult.success();
+                });
+            }
+            case RETRY_PRIMARY -> startRecoveryAction(RecoveryActionController.Action.RETRY_PRIMARY,
+                    manager::recheckAndRepairDatabase);
+            case RECHECK -> startRecoveryAction(RecoveryActionController.Action.RECHECK,
+                    manager::recheckAndRepairDatabase);
+            case REPAIR -> startRecoveryAction(RecoveryActionController.Action.REPAIR,
+                    manager::recheckAndRepairDatabase);
+            case HEALTHY_BACKUP -> startRecoveryAction(RecoveryActionController.Action.HEALTHY_BACKUP, () -> {
+                lastManualBackupResult = manager.createHealthyBackupNow();
+                return lastManualBackupResult.localSuccess();
+            });
+            case SNAPSHOT -> startRecoveryAction(RecoveryActionController.Action.SNAPSHOT, manager::createSafetyBackup);
+            case RESTORE -> startRecoveryAction(RecoveryActionController.Action.RESTORE, manager::restoreLatestSafetyBackup);
+            case CREATE_EMPTY -> {
+                if (!confirmEmptyDatabase) {
+                    confirmEmptyDatabase = true;
+                    toastWarning("Die beschädigte Datei bleibt in Quarantäne. Zum Erstellen erneut klicken.");
+                } else {
+                    startRecoveryAction(RecoveryActionController.Action.CREATE_EMPTY,
+                            manager::createEmptyDatabaseAfterPhysicalRecovery);
+                }
+            }
+        }
     }
 
     private void startRecoveryAction(RecoveryActionController.Action action, Supplier<Boolean> operation) {
         actionController.start(action, operation, RecoveryActionExecutor.get(),
-                runnable -> MinecraftClient.getInstance().execute(runnable), this::completeRecoveryAction);
+                runnable -> MinecraftClient.getInstance().execute(runnable), technicalFinalizer,
+                this::completeRecoveryAction);
     }
 
     private void completeRecoveryAction(RecoveryActionController.Result result) {
         if (result.error() != null) CreditManagerClient.LOGGER.error("Recovery action {} failed", result.action(), result.error());
         if (!result.success()) {
-            toastError(switch (result.action()) {
-                case REPAIR -> "Schema konnte noch nicht vollständig repariert werden.";
-                case RECHECK -> "Datenprüfung ist weiterhin erforderlich.";
-                case HEALTHY_BACKUP -> lastManualBackupResult == null
-                        ? "Gesundes Backup konnte nicht erstellt werden." : lastManualBackupResult.message();
-                case SNAPSHOT -> "Recovery-Snapshot konnte nicht erstellt werden.";
-                case RESTORE -> "Keine valide Sicherung konnte wiederhergestellt werden.";
-                case CREATE_EMPTY -> "Neue Datenbank konnte nicht sicher erstellt werden.";
-            });
+            toastError(failureMessage(result));
             refreshViewState();
             return;
         }
@@ -257,38 +262,92 @@ public final class ModernRecoveryScreen extends ModernBaseScreen {
                 toastSuccess("Recovery-Snapshot wurde erstellt und ist nicht automatisch restore-fähig.");
                 refreshViewState();
             }
-            case REPAIR -> {
-                toastSuccess("Schema erfolgreich geprüft und repariert.");
-                CreditManagerClient.rebindAfterStorageRecovery();
-                MinecraftClient.getInstance().setScreen(new ModernMainScreen(manager));
-            }
-            case RECHECK -> {
-                toastSuccess("Datenbankprüfung abgeschlossen.");
-                CreditManagerClient.rebindAfterStorageRecovery();
-                MinecraftClient.getInstance().setScreen(new ModernMainScreen(manager));
-            }
-            case RESTORE -> {
-                toastSuccess("Valide Sicherung geladen.");
-                CreditManagerClient.rebindAfterStorageRecovery();
-                MinecraftClient.getInstance().setScreen(new ModernMainScreen(manager));
-            }
-            case CREATE_EMPTY -> {
-                toastSuccess("Neue leere Datenbank erstellt. Die beschädigte Datei bleibt in Quarantäne.");
-                CreditManagerClient.rebindAfterStorageRecovery();
+            case PATH_CHECK, APPLY_STORAGE -> refreshViewState();
+            case REPAIR_STORAGE_CONFIG, REPAIR, RECHECK, RETRY_PRIMARY, RESTORE, CREATE_EMPTY, AUTO_DETECT -> {
+                toastSuccess(successMessage(result.action()));
                 MinecraftClient.getInstance().setScreen(new ModernMainScreen(manager));
             }
         }
     }
 
+    private String failureMessage(RecoveryActionController.Result result) {
+        if (result.error() instanceof RecoveryTechnicalFinalizer.TechnicalCompletionException
+                && result.error().getMessage() != null) return result.error().getMessage();
+        RecoveryActionController.Action action = result.action();
+        String databaseReason = DatabaseManager.getInstance().recoveryMessage();
+        String storageReason = FileManager.storageFailureReason();
+        return switch (action) {
+            case REPAIR_STORAGE_CONFIG -> lastStorageConfigurationRepairResult == null
+                    ? "Storage-Konfiguration konnte nicht sicher repariert werden."
+                    : lastStorageConfigurationRepairResult.message();
+            case REPAIR -> "Schema konnte noch nicht vollständig repariert werden. " + databaseReason;
+            case RECHECK, RETRY_PRIMARY -> !databaseReason.isBlank() ? databaseReason
+                    : !storageReason.isBlank() ? storageReason : "Datenprüfung ist weiterhin erforderlich.";
+            case AUTO_DETECT, APPLY_STORAGE -> lastStorageChangeResult == null
+                    ? "Storage-Konfiguration konnte nicht übernommen werden." : lastStorageChangeResult.message();
+            case HEALTHY_BACKUP -> lastManualBackupResult == null
+                    ? "Gesundes Backup konnte nicht erstellt werden." : lastManualBackupResult.message();
+            case SNAPSHOT -> "Recovery-Snapshot konnte nicht erstellt werden.";
+            case RESTORE -> "Keine valide Sicherung mit passender Storage-Identität konnte wiederhergestellt werden.";
+            case CREATE_EMPTY -> "Neue Datenbank konnte nicht sicher erstellt werden.";
+            case PATH_CHECK -> "Datenpfad konnte nicht bestätigt werden.";
+        };
+    }
+
+    private String successMessage(RecoveryActionController.Action action) {
+        return switch (action) {
+            case REPAIR_STORAGE_CONFIG -> lastStorageConfigurationRepairResult == null
+                    ? "Storage-Konfiguration wurde sicher repariert."
+                    : lastStorageConfigurationRepairResult.message();
+            case REPAIR -> "Schema erfolgreich geprüft und repariert.";
+            case RECHECK -> "Storage und Datenbank wurden erneut geprüft.";
+            case RETRY_PRIMARY -> "Primärzugriff wurde hergestellt und die Datenbank geprüft.";
+            case RESTORE -> "Valide Sicherung wurde geladen.";
+            case CREATE_EMPTY -> "Neue leere Datenbank erstellt. Die beschädigte Datei bleibt in Quarantäne.";
+            case AUTO_DETECT -> lastStorageChangeResult == null
+                    ? "Automatische Storage-Erkennung war erfolgreich." : lastStorageChangeResult.message();
+            default -> "Aktion wurde erfolgreich abgeschlossen.";
+        };
+    }
+
+    private String actionLabel(RecoveryActionPolicy.Action action) {
+        return switch (action) {
+            case REPAIR_STORAGE_CONFIG -> "Storage-Konfiguration reparieren";
+            case CHANGE_PATH -> "Speicherpfad ändern";
+            case AUTO_DETECT -> "Automatisch erkennen";
+            case RECHECK -> "Neu prüfen";
+            case RETRY_PRIMARY -> "Primärzugriff erneut versuchen";
+            case REPAIR -> "Schema reparieren";
+            case HEALTHY_BACKUP -> "Gesundes Backup jetzt";
+            case SNAPSHOT -> "Snapshot sichern";
+            case RESTORE -> "Backup laden";
+            case CREATE_EMPTY -> confirmEmptyDatabase ? "Erneut bestätigen" : "Neue leere DB";
+            case COPY_DIAGNOSTICS -> "Diagnose kopieren";
+        };
+    }
+
+    private int actionColor(RecoveryActionPolicy.Action action) {
+        return switch (action) {
+            case CREATE_EMPTY -> ModernUi.theme().buttonDanger;
+            case REPAIR_STORAGE_CONFIG, REPAIR, HEALTHY_BACKUP, CHANGE_PATH -> ModernUi.theme().buttonPrimary;
+            default -> ModernUi.theme().buttonNeutral;
+        };
+    }
+
     private String actionLabel(RecoveryActionController.Action action) {
         if (action == null) return "Recovery";
         return switch (action) {
+            case REPAIR_STORAGE_CONFIG -> "Storage-Konfiguration reparieren";
             case REPAIR -> "Schema reparieren";
-            case RECHECK -> "Datenbank prüfen";
+            case RECHECK -> "Storage und Datenbank prüfen";
+            case RETRY_PRIMARY -> "Primärzugriff prüfen";
             case HEALTHY_BACKUP -> "Gesundes Backup erstellen";
             case SNAPSHOT -> "Recovery-Snapshot sichern";
             case RESTORE -> "Backup wiederherstellen";
             case CREATE_EMPTY -> "Neue Datenbank erstellen";
+            case PATH_CHECK -> "Datenpfad prüfen";
+            case APPLY_STORAGE -> "Datenpfad umstellen";
+            case AUTO_DETECT -> "Storage automatisch erkennen";
         };
     }
 
@@ -299,6 +358,14 @@ public final class ModernRecoveryScreen extends ModernBaseScreen {
         long minutes = seconds / 60L;
         if (minutes < 60L) return minutes + " min";
         return minutes / 60L + " h";
+    }
+
+    private String path(Path path) {
+        return path == null ? "nicht verfügbar" : path.toString();
+    }
+
+    private String value(Object value) {
+        return value == null ? "nicht verfügbar" : value.toString();
     }
 
     @Override
@@ -326,9 +393,18 @@ public final class ModernRecoveryScreen extends ModernBaseScreen {
     private record RecoverySnapshot(List<String> lines) { }
 
     private record RecoveryViewState(Status status, List<String> lines) {
-        private static RecoveryViewState loading() { return new RecoveryViewState(Status.LOADING, List.of("Recovery-Informationen werden geladen…")); }
-        private static RecoveryViewState ready(List<String> lines) { return new RecoveryViewState(Status.READY, List.copyOf(lines)); }
-        private static RecoveryViewState error(String message) { return new RecoveryViewState(Status.ERROR, List.of(message)); }
+        private static RecoveryViewState loading() {
+            return new RecoveryViewState(Status.LOADING, List.of("Recovery-Informationen werden geladen…"));
+        }
+
+        private static RecoveryViewState ready(List<String> lines) {
+            return new RecoveryViewState(Status.READY, List.copyOf(lines));
+        }
+
+        private static RecoveryViewState error(String message) {
+            return new RecoveryViewState(Status.ERROR, List.of(message));
+        }
+
         private enum Status { LOADING, READY, ERROR }
     }
 }

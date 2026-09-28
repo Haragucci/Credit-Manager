@@ -231,7 +231,7 @@ public final class ModernPaylogScreen extends ModernBaseScreen {
             return true;
         }
         if (queryError != null && errorButtons.size() == 2 && ModernUi.contains(click.x(), click.y(), errorButtons.get(1).x(), errorButtons.get(1).y(), errorButtons.get(1).width(), errorButtons.get(1).height())) {
-            if (!manager.recheckAndRepairDatabase()) {
+            if (!manager.recheckAndRepairDatabase() || !CreditManagerClient.rebindAfterStorageRecovery()) {
                 queryError = "Datenbankprüfung konnte nicht abgeschlossen werden.";
                 return true;
             }

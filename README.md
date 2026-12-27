@@ -1,14 +1,80 @@
+
 # CreditManager
 
-CreditManager ist eine clientseitige Fabric-Mod für Minecraft **1.21.11**. Sie dokumentiert Forderungen, Schulden, Geld- und Item-Zahlungen sowie erkannte Paylogs lokal auf deinem Rechner.
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+![Minecraft](https://img.shields.io/badge/Minecraft-1.21.11-green)
+![Java](https://img.shields.io/badge/Java-21-orange)
+![Fabric](https://img.shields.io/badge/Modloader-Fabric-blue)
+![Version](https://img.shields.io/badge/Version-1.3.1--beta-yellow)
 
-**Version:** `1.3.1-beta` · **Java:** `21` · **Minecraft:** `1.21.11`
+**An open-source, client-side financial management mod for Minecraft.**
 
-**Runtime-Stack:** Fabric Loader `0.18.4` oder neuer · Fabric API `0.141.3+1.21.11` · Loom `1.16.3` · H2 `2.3.230`
+[English](README.md) | [Deutsch](README.de.md)
 
-## Bedienung
+## Overview
 
-Öffne die GUI mit:
+CreditManager is a client-side Fabric mod designed to simplify
+financial management within Minecraft multiplayer economy communities,
+particularly OPSUCHT.net.
+
+It provides an integrated solution for managing debts, receivables,
+monetary payments, item-based payments, transaction logs and financial
+statistics directly within Minecraft.
+
+The project aims to replace manual bookkeeping with a reliable,
+structured and privacy-conscious local solution, with a strong focus
+on data integrity, performance and maintainability.
+
+## Features
+
+- Debt and receivable management with amounts, due dates and notes
+- Monetary and item-based payment tracking
+- Automatic payment log detection
+- Searchable transaction history with pagination
+- Advanced deal status filters and archived entries
+- Local financial statistics
+- Dark, light and customizable themes
+- Persistent local database
+- Automated backup and recovery mechanisms
+- Legacy data migration
+- Protection against concurrent database access
+
+## Screenshots
+
+### Main Menu
+
+![Main Menu](docs/images/main-menu-preview.png)
+
+### Deal Management
+
+![Deal Management](docs/images/deal-screen-preview.png)
+
+### Payment Logs
+
+![Payment Logs](docs/images/paylogs-preview.png)
+
+## Compatibility
+
+| Component | Version |
+|---|---|
+| CreditManager | 1.3.1-beta |
+| Minecraft | 1.21.11 |
+| Java | 21 |
+| Fabric Loader | 0.18.4 or newer |
+| Fabric API | 0.141.3+1.21.11 |
+| Fabric Loom | 1.16.3 |
+| H2 Database | 2.3.230 |
+
+## Installation
+
+1. Install [Fabric Loader](https://fabricmc.net/use/installer/).
+2. Install the compatible [Fabric API](https://modrinth.com/mod/fabric-api).
+3. Place the compiled CreditManager JAR in your Minecraft `mods` folder.
+4. Launch Minecraft using Fabric.
+
+## Usage
+
+Open the CreditManager interface using one of the following commands:
 
 ```text
 /cm
@@ -16,67 +82,170 @@ CreditManager ist eine clientseitige Fabric-Mod für Minecraft **1.21.11**. Sie 
 /OpCreditManager
 ```
 
-Dort lassen sich Deals, Zahlungen, Paylogs, Statistiken und Einstellungen verwalten.
+The interface provides access to deals, payments, payment logs,
+statistics and settings.
 
-## Funktionen
+## Architecture and Data Integrity
 
-- Forderungen und Schulden mit Betrag, Fälligkeit, Bezeichnung und Notiz
-- Geld- und Item-Zahlungen mit Detail- und Item-Ansicht
-- Automatische Paylog-Erkennung, Suche und 500er-Paginierung
-- Statusfilter für aktive, offene, teilweise bezahlte, bezahlte, abgeschlossene, stornierte und alle Deals einschließlich archivierter Einträge
-- Lokale Statistiken sowie Dark-, Light- und Custom-Themes
+CreditManager uses an embedded H2 database to persist application data
+locally without requiring an external database server.
 
-## Daten
+The storage architecture prioritizes reliability, non-destructive
+recovery and protection against accidental data loss.
 
-Alle Daten liegen im persistenten Instanzordner unter `CreditManagerLogs/`. Bei LabyMod liegt dieser Ordner direkt unter der jeweiligen LabyMod-Instanz und damit außerhalb des austauschbaren `overlay/`-Ordners.
+### Persistent Storage
 
-- Deals, Zahlungen, Ereignisse und Paylogs werden in der lokalen H2-Datenbank `creditmanager.mv.db` gespeichert.
-- H2 `2.3.230` ist als Jar-in-Jar im Release-Artefakt eingebettet; es ist keine separate H2-Installation und keine externe Datenbankverbindung erforderlich.
-- Alte JSON-Dateien werden beim Start automatisch und verlustfrei migriert; sie werden danach archiviert, nicht gelöscht.
-- H2-Sicherungen werden als validierte ZIP-Archive mit Manifest im Unterordner `backups/` angelegt.
-- Vollständig logisch validierte Healthy Backups werden zusätzlich in einen pro Instanz isolierten Mirror unter dem stabilen Benutzerprofil gespiegelt. Dieser Mirror liegt außerhalb von Datenroot, Instanz und LabyMod-Overlay und besitzt einen eigenen Katalog sowie eigene Retention.
-- Die Recovery-Ansicht trennt den normal wiederherstellbaren Befehl **Gesundes Backup jetzt** klar vom forensischen, nicht automatisch wiederherstellbaren **Recovery-Snapshot**.
-- Ein exklusiver Prozess-Lock verhindert, dass zwei Minecraft-Prozesse gleichzeitig dieselbe lokale Datenbank öffnen; eine zweite Instanz bleibt schreibgesperrt und erzeugt keine Ersatzdatenbank.
-- Datenbank und `storage_identity.json` tragen dieselbe Storage-Identität. Fehlende oder widersprüchliche Identitäten sowie eine verschwundene Datenbank führen zu einem typisierten, nicht destruktiven Recovery-Zustand.
-- Bestätigte Mutationen lösen asynchron zusammengefasste, revisionsgebundene Backup-Checkpoints aus. Der Schutzstatus unterscheidet `HEALTHY`, `LOCAL_ONLY`, `MIRROR_ONLY`, `DEGRADED` und `CRITICAL`; erst nach der begrenzten Grace Policy sperrt `CRITICAL` neue Domain-Änderungen. Bereits bestätigte DB-Commits bleiben gültig.
-- Beim Beenden wird der Storage-Lease zuletzt freigegeben. Läuft eine kritische Recovery- oder Backup-Phase über das Zeitlimit hinaus, bleibt der Lease bis zum JVM-Ende gehalten.
-- Kann die aktive Datenbank nicht gelesen werden oder ist sie unerwartet leer, sperrt CreditManager Schreibvorgänge und zeigt die Wiederherstellungsansicht statt einer leeren Normal-GUI.
-- Eine Wiederherstellung legt die bisherige Datenbank zuerst unter `recovery/quarantine/` ab; sie wird nicht still gelöscht oder überschrieben.
-- Item-Zahlungen sind reine Dokumentation und übertragen keine Items an einen Server.
+Application data is stored in the persistent instance directory:
 
-## Vorschau
+`CreditManagerLogs/`
 
-### Hauptmenü
+For LabyMod installations, this directory is located outside the
+replaceable `overlay/` directory.
 
-![CreditManager-Hauptmenü](docs/images/main-menu-preview.png)
+Deals, payments, events and payment logs are stored in:
 
-### Deal-Ansicht
+`creditmanager.mv.db`
 
-![CreditManager-Deal-Ansicht](docs/images/deal-screen-preview.png)
+H2 is embedded directly in the release artifact using Jar-in-Jar
+packaging.
 
-### Paylogs
+### Backup and Recovery
 
-![CreditManager-Paylogs](docs/images/paylogs-preview.png)
+- Validated ZIP backups containing backup manifests
+- Instance-isolated backup mirrors outside the primary data directory
+- Independent backup catalogs and retention policies
+- Separation between recoverable backups and forensic snapshots
+- Revision-bound asynchronous backup checkpoints
+- Non-destructive recovery workflows
+- Quarantine of existing databases before restoration
 
-## Installation
+### Database Protection
 
-1. [Fabric Loader](https://fabricmc.net/use/installer/) `0.18.4` oder neuer und [Fabric API](https://modrinth.com/mod/fabric-api) für Minecraft 1.21.11 installieren.
-2. Die CreditManager-`.jar` in den Ordner `mods` legen.
-3. Minecraft mit Fabric starten.
+An exclusive process lock prevents concurrent Minecraft processes
+from accessing the same database in write mode.
 
-## Entwicklung und Release
+Database and storage identities are validated to detect missing,
+inconsistent or unexpectedly replaced storage.
 
-Der vollständige automatisierte Release-Lauf ist:
+The protection system distinguishes between the following states:
+
+- `HEALTHY`
+- `LOCAL_ONLY`
+- `MIRROR_ONLY`
+- `DEGRADED`
+- `CRITICAL`
+
+Critical storage failures can restrict new write operations after
+a bounded grace period while preserving previously committed
+database transactions.
+
+Unreadable or unexpectedly empty databases trigger a recovery
+interface instead of silently creating replacement data.
+
+### Data Migration
+
+Legacy JSON files are automatically migrated to the H2 database
+and archived rather than deleted.
+
+### Privacy
+
+CreditManager stores its financial records locally.
+
+Item-based payments are documentation only. The mod does not
+transfer items to multiplayer servers.
+
+## Development
+
+### Requirements
+
+- Java Development Kit 21
+- Git
+- Gradle Wrapper
+
+### Clone the Repository
+
+```bash
+git clone https://github.com/Haragucci/Credit-Manager.git
+cd Credit-Manager
+```
+
+### Build
+
+Windows:
+
+```powershell
+.\gradlew.bat build
+```
+
+Linux and macOS:
+
+```bash
+./gradlew build
+```
+
+### Automated Release Validation
 
 ```powershell
 .\gradlew.bat clean test verifyAmountParser check build remapJar verifyReleaseJar verifyNoDevCommandsInRelease verifyReadmeVersion
+```
+
+### Performance Tests
+
+```powershell
 .\gradlew.bat performanceTest --project-prop=creditmanager.performanceTests=true
 ```
 
-Die Veröffentlichung darf erst nach dem manuellen Fabric-/OPSUCHT-/Recovery-/GUI-Test erfolgen. Die vollständige Checkliste und die SHA-256-Prüfung stehen in [docs/RELEASE_VALIDATION.md](docs/RELEASE_VALIDATION.md).
+Releases require additional manual Fabric, OPSUCHT, recovery and
+GUI validation.
 
-## Hinweis und Lizenz
+See [Release Validation](docs/RELEASE_VALIDATION.md) for the complete
+release checklist and SHA-256 verification procedure.
 
-CreditManager ist ein privates, inoffizielles Projekt und steht in keiner offiziellen Verbindung zu OPSUCHT.net, Mojang, Microsoft oder Fabric.
+## Project Goals
 
-Copyright © 2026 Haragucci / Tilljan. Alle Rechte vorbehalten. Details stehen in [LICENSE](LICENSE).
+CreditManager aims to provide a dependable open-source foundation
+for financial management within Minecraft economy communities.
+
+Future development priorities include:
+
+- Improved compatibility with future Minecraft and Fabric versions
+- Expanded automated test coverage
+- Continuous performance optimization
+- Improved accessibility and user experience
+- Further improvements to database reliability and recovery
+- Better documentation and contributor onboarding
+- Sustainable and maintainable software architecture
+
+## Contributing
+
+Contributions, bug reports, feature requests and technical feedback
+are welcome.
+
+If you encounter an issue or have an improvement suggestion, please
+open an issue in the GitHub repository.
+
+Before submitting substantial changes, consider opening an issue
+to discuss the proposed implementation.
+
+Contributions must comply with the project's license.
+
+## License
+
+Copyright (C) 2026 Haragucci / Tilljan
+
+CreditManager is licensed under the GNU General Public License
+version 3.0 (GPL-3.0-only).
+
+You may use, modify and redistribute this software under the terms
+of the GPL-3.0.
+
+See the [LICENSE](LICENSE) file for the complete license text.
+
+## Disclaimer
+
+CreditManager is an independent, unofficial community project.
+
+It is not affiliated with, endorsed by or officially associated
+with OPSUCHT.net, Mojang Studios, Microsoft or Fabric.
+
+Minecraft and related trademarks belong to their respective owners.
